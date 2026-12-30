@@ -1,14 +1,15 @@
 ---
 name: Bug Report
-about: Report a bug, crash, or rendering issue with a minimal reproduction (no patches or diffs)
+about: Report a bug, crash, or rendering issue with a minimal reproduction
 title: ""
 labels: bug
 ---
 
 <!--
-Security issue? Do not file it here. Use https://github.com/anomalyco/bloodshot/security/advisories/new.
-Note: Bloodshot does not accept external pull requests or code patches. Please share only the
-symptom and a minimal reproduction; do not paste patches, diffs, or proposed fixes.
+Report security issues privately. See .github/SECURITY.md.
+
+We welcome vibe-coded and hand-coded performance improvements.
+Submit pull requests to this fork only. Leave patches out of upstream issues.
 -->
 
 **Version**

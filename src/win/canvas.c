@@ -33,6 +33,9 @@ typedef struct {
   Picture pictures[ChildMax];
   WGPUDevice device;
   WGPUComputePipeline pipeline, warp;
+  WGPUBindGroup shutter_bg, warp_bg;
+  WGPUTexture shutter_bg_tex;
+  WGPUBuffer shutter_bg_plate, shutter_bg_isolated, shutter_bg_filtered;
   WGPUBuffer sum, output, params, canvas, plate, filtered, staging;
   uint32_t w, h;
   Routes routes;
@@ -52,7 +55,7 @@ typedef struct {
   float outer[16];
   uint32_t group;
   WGPUTexture surface;
-  bool drawn, ready, finished, high, grade, read_layer;
+  bool drawn, ready, finished, high, grade, read_layer, output_pending;
   float cinema[BS_CINEMA_SLOTS];
   Negative film;
   uint64_t exr_handle, exr_picture;
@@ -95,9 +98,12 @@ static void reset(void) {
   // Only release the selected slot's shutter resources; win_target owns the
   // shared bridge texture and UI readback buffer across lazy prepare() calls
   // and precomp slot switches.
+  // prepare() can reset while draw() still owns the current encoder.
   drop_pictures();
   clear_pipelines();
   release_routes(&gpu.routes);
+  if (gpu.shutter_bg) wgpuBindGroupRelease(gpu.shutter_bg);
+  if (gpu.warp_bg) wgpuBindGroupRelease(gpu.warp_bg);
   const WGPUBuffer bufs[] = {gpu.staging, gpu.filtered, gpu.plate, gpu.canvas,
                              gpu.sum, gpu.output, gpu.params};
   bs_canvas_release_wgpu(gpu.warp, gpu.pipeline, bufs,
@@ -141,6 +147,55 @@ static bool prepare(WGPUDevice d, uint32_t w, uint32_t h) {
   gpu.device = d;
   gpu.w = w;
   gpu.h = h;
+  return true;
+}
+static bool win_dispatch_shutter(WGPUDevice device, WGPUCommandEncoder encoder,
+                                 WGPUTexture target, uint32_t w, uint32_t h,
+                                 uint32_t flags, const WGPUBuffer *bufs) {
+  if (target != win.texture || !win.texture_view || frame.params.layer[BS_LAYER_ROUTE]) {
+    return bs_canvas_dispatch_shutter(&(BsShutterDispatchSpec){
+        .device = device, .encoder = encoder, .target = target, .w = w, .h = h,
+        .flags = flags, .shutter = gpu.pipeline, .warp = gpu.warp,
+        .bufs = bufs, .nbufs = 8});
+  }
+  if (gpu.shutter_bg_tex != target || gpu.shutter_bg_plate != gpu.plate ||
+      gpu.shutter_bg_isolated != gpu.routes.isolated ||
+      gpu.shutter_bg_filtered != gpu.filtered) {
+    if (gpu.shutter_bg) { wgpuBindGroupRelease(gpu.shutter_bg); gpu.shutter_bg = NULL; }
+    if (gpu.warp_bg) { wgpuBindGroupRelease(gpu.warp_bg); gpu.warp_bg = NULL; }
+    gpu.shutter_bg_tex = target;
+    gpu.shutter_bg_plate = gpu.plate;
+    gpu.shutter_bg_isolated = gpu.routes.isolated;
+    gpu.shutter_bg_filtered = gpu.filtered;
+  }
+  bool hud = (flags & BS_CANVAS_HUD) != 0;
+  bool lens = (flags & BS_CANVAS_LENS_FINAL) == BS_CANVAS_LENS_FINAL;
+  for (unsigned step = hud; step <= (unsigned)lens; step++) {
+    WGPUComputePipeline pipeline = step ? gpu.warp : gpu.pipeline;
+    WGPUBindGroup *slot = step ? &gpu.warp_bg : &gpu.shutter_bg;
+    if (!*slot) {
+      WGPUBindGroupEntry entries[9];
+      for (unsigned i = 0; i < 9; i++) {
+        entries[i] = (WGPUBindGroupEntry)WGPU_BIND_GROUP_ENTRY_INIT;
+        entries[i].binding = i;
+      }
+      entries[0].textureView = win.texture_view;
+      for (unsigned i = 0; i < 8; i++) entries[i + 1].buffer = bufs[i];
+      WGPUBindGroupDescriptor bg = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+      bg.layout = wgpuComputePipelineGetBindGroupLayout(pipeline, 0);
+      bg.entries = entries;
+      bg.entryCount = 9;
+      *slot = wgpuDeviceCreateBindGroup(device, &bg);
+      wgpuBindGroupLayoutRelease(bg.layout);
+      if (!*slot) return false;
+    }
+    WGPUComputePassEncoder pass = wgpuCommandEncoderBeginComputePass(encoder, NULL);
+    wgpuComputePassEncoderSetPipeline(pass, pipeline);
+    wgpuComputePassEncoderSetBindGroup(pass, 0, *slot, 0, NULL);
+    wgpuComputePassEncoderDispatchWorkgroups(pass, (w + 7) / 8, (h + 7) / 8, 1);
+    wgpuComputePassEncoderEnd(pass);
+    wgpuComputePassEncoderRelease(pass);
+  }
   return true;
 }
 static void draw(void *ctx, void *device, void *encoder, void *target,
@@ -196,25 +251,31 @@ static void draw(void *ctx, void *device, void *encoder, void *target,
     const char *error = bs_develop(&frame.film, frame.cinema, frame.params.seed);
     if (error) { fail(error); return; }
   }
-  WGPUQueue q = wgpuDeviceGetQueue(device);
   if (print)
-    wgpuQueueWriteBuffer(q, gpu.plate, 0, frame.film.sample.px, 16ull * w * h);
-  wgpuQueueWriteBuffer(q, gpu.params, 0, &frame.params, sizeof frame.params);
-  wgpuQueueRelease(q);
+    wgpuQueueWriteBuffer(win.queue, gpu.plate, 0, frame.film.sample.px, 16ull * w * h);
+  if (win_batch_on()) {
+    if (!win_stage_copy(encoder, gpu.params, &frame.params, sizeof frame.params)) {
+      if (!frame.error[0]) fail("cannot stage Windows shutter params");
+      return;
+    }
+  } else {
+    wgpuQueueWriteBuffer(win.queue, gpu.params, 0, &frame.params, sizeof frame.params);
+  }
   const WGPUBuffer bufs[] = {
       gpu.sum, gpu.output, gpu.params, gpu.canvas, gpu.plate,
       frame.params.layer[BS_LAYER_ROUTE] ? gpu.routes.current : gpu.routes.empty,
       gpu.routes.isolated, gpu.filtered,
   };
-  if (!bs_canvas_dispatch_shutter(&(BsShutterDispatchSpec){
-          .device = device, .encoder = encoder, .target = target, .w = w, .h = h,
-          .flags = frame.params.flags, .shutter = gpu.pipeline, .warp = gpu.warp,
-          .bufs = bufs, .nbufs = 8})) {
+  if (!win_dispatch_shutter(device, encoder, target, w, h, frame.params.flags, bufs)) {
     if (!frame.error[0]) fail("cannot bind Windows shutter");
     return;
   }
   if ((frame.params.flags & BS_CANVAS_RESOLVE_MASK) == BS_CANVAS_RESOLVE_MASK) {
-    bs_canvas_copy_output(encoder, gpu.output, frame.params.stride, target, w, h);
+    if (win_batch_on() && !selected) {
+      frame.output_pending = true;
+    } else {
+      bs_canvas_copy_output(encoder, gpu.output, frame.params.stride, target, w, h);
+    }
     frame.ready = true;
   }
   frame.drawn = true;
@@ -237,13 +298,12 @@ static uint64_t pixels(uint8_t *out, uint64_t n) {
   return n;
 }
 #include "../linux/prefilter.h"
-void bloodshot_canvas_ui_done(void) {
-  bool ok = win_pump();
+static void finish_pass(bool ok) {
   while (frame.pending) {
     WGPUTexture texture = frame.pending;
     frame.pending = NULL;
     if (ok) {
-      ok = prefilter(texture, win.queue) && dispatch(texture);
+      ok = win_flush() && prefilter(texture, win.queue) && dispatch(texture);
       if (ok && win.device) {
         wgpuDevicePoll(win.device, false, NULL);
         if (win.instance) wgpuInstanceProcessEvents(win.instance);
@@ -257,6 +317,8 @@ void bloodshot_canvas_ui_done(void) {
     frame.drawn = frame.ready = false;
   }
 }
+void bloodshot_canvas_ui_done(void) { finish_pass(win_pump()); }
+#include "direct.h"
 #include "../linux/children.h"
 // UI normally uses the desktop's 1x/2x scale. For 4x stills render the same
 // point-space draw buffers into a separate high density offscreen target.
@@ -335,6 +397,7 @@ static bool arm(void) {
 }
 uint64_t bloodshot_canvas_begin(uint64_t av, uint32_t blur, float weight,
                                 uint32_t flags) {
+  win_flush();
   clear_jobs();
   win_disarm();
   if (frame.pending) {
@@ -345,7 +408,7 @@ uint64_t bloodshot_canvas_begin(uint64_t av, uint32_t blur, float weight,
   frame.count = 0;
   memset(frame.params.layer, 0, sizeof frame.params.layer);
   clear_group();
-  frame.armed = frame.aborted = frame.read_layer = false;
+  frame.armed = frame.aborted = frame.read_layer = frame.output_pending = false;
   memset(frame.links, 0, sizeof frame.links);
   gpu.routes.count = 0;
   if (av)
@@ -365,8 +428,8 @@ uint64_t bloodshot_canvas_try_batch(const void *quads, uint64_t nq,
                                     uint64_t nk) {
   // Metal's dual-source vibrancy shader writes a tint into a punched hole.
   // Windows UI clears it instead. Recover the backing color under the UI when
-  // the first base operation replaces the entire canvas. Never consume the
-  // batch: the normal UI draw still owns the ink. Decode binary16 lanes via
+  // the first base operation replaces the entire canvas. The normal UI draw
+  // still owns the ink, unless direct.h can supply it. Decode binary16 lanes via
   // BsHalf so MSVC x86_64 builds do not emit __extendhfsf2 calls.
   if (!(frame.params.flags & (BS_CANVAS_LAYER | BS_CANVAS_HUD)) && nq && quads) {
     QuadInst q;
@@ -386,11 +449,9 @@ uint64_t bloodshot_canvas_try_batch(const void *quads, uint64_t nq,
   }
   if (nm && !draw_child(images, nm)) frame.aborted = true;
   (void)tris;
-  (void)nt;
-  (void)other;
   (void)picture;
   (void)nk;
-  return 0;
+  return win_direct(quads, nq, images, nm, nt + other);
 }
 
 uint64_t bloodshot_canvas_arm_base(uint64_t host, uint32_t w, uint32_t h,
@@ -520,7 +581,10 @@ uint64_t bloodshot_canvas_arm_layer(
     return fail("invalid layer transform, bounds, matte or effects");
   unsigned flags = (frame.params.flags & TapFlags) | BS_CANVAS_LAYER;
   const int route = (int)layer_params_ptr[BS_LAYER_ROUTE];
-  if (route >= 0 && !select_group(isolation, outer_ptr, outer_len, &flags)) return 0;
+  if (route >= 0) {
+    if (isolation != frame.group && !win_flush()) return 0;
+    if (!select_group(isolation, outer_ptr, outer_len, &flags)) return 0;
+  }
   if (!set_effects(effects_ptr, effects_len, route >= 0 ? layer_params_ptr : NULL)) return 0;
   if (mesh_len && !mesh_layer(mesh_ptr, mesh_len)) return 0;
   if (!bs_canvas_set_stamps(rects_ptr, rects_len, rect_count, frame.rects,
@@ -543,6 +607,7 @@ uint64_t bloodshot_canvas_arm_layer(
 uint64_t bloodshot_canvas_arm_hud(void) {
   if (!frame.drawn || !(frame.params.flags & BS_CANVAS_LENS))
     return fail("missing scene for lens HUD");
+  if (frame.group && !win_flush()) return 0;
   if (!end_group(false)) return 0;
   frame.drawn = false;
   frame.params.flags = (frame.params.flags & TapFlags) | BS_CANVAS_HUD | BS_CANVAS_FINAL;
@@ -554,7 +619,7 @@ uint64_t bloodshot_canvas_finish(void) {
   if (frame.armed || frame.pending)
     bloodshot_canvas_ui_done();
   if (frame.drawn && frame.group) {
-    if (!end_group(true)) return 0;
+    if (!win_flush() || !end_group(true)) return 0;
     if (win.device) {
       wgpuDevicePoll(win.device, false, NULL);
       if (win.instance) wgpuInstanceProcessEvents(win.instance);
@@ -568,9 +633,11 @@ uint64_t bloodshot_canvas_finish(void) {
     return 0;
   }
   frame.finished = frame.ready;
-  if (selected && frame.finished && !resolve_child()) {
-    frame.finished = false;
-    return 0;
+  if (selected && frame.finished) {
+    if (!win_flush() || !resolve_child()) {
+      frame.finished = false;
+      return 0;
+    }
   }
   return 1;
 }
@@ -583,6 +650,7 @@ uint64_t bloodshot_canvas_negative(uint32_t w, uint32_t h, const uint8_t *path, 
 extern uint64_t bloodshot_cinema_post_slice(uint8_t *, uint64_t, uint32_t,
                                             uint32_t, const float *,
                                             uint64_t, uint32_t);
+#include "readback.h"
 uint64_t bloodshot_canvas_read_bgra(uint8_t *out, uint64_t n, uint32_t w,
                                     uint32_t h) {
   if (!out || !w || !h || (uint64_t)w * h > n / 4u)

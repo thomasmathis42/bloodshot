@@ -1,6 +1,6 @@
 # Verify the scene, then inspect the delivery
 
-A layout check, a shuttered picture and the decoded movie answer different questions. Keep the approved cut and write each new proof to a fresh path.
+Check layout, exposure and the decoded result. Keep each revision separate from the approved cut.
 
 ## Find the first broken frame
 

@@ -41,7 +41,8 @@ Layout: the engine (`src/` minus `src/examples/`), native platform hosts (`src/m
   `.blood/` are gitignored.
 - **Only Blood, no Python.** Every engine module, CLI tool, generator, QA check, and test is
   written in Blood (with C23/Obj-C/MSL/WGSL only for native platform/GPU hosts and minimal
-  POSIX/bash glue in `scripts/`). Zero `.py`, `.pyw`, `.pyi`, or `.py.inc` files, zero Python
+  POSIX/bash glue in `scripts/`). The native Windows exporter is in `tools/win-export/`.
+  Zero `.py`, `.pyw`, `.pyi`, or `.py.inc` files, zero Python
   shebangs, zero inline Python (`-c` / heredoc), and zero runtime `python3` subprocesses; PRs
   adding Python are rejected in review and by `tools/python_files.blood` (across `src/`, `tools/`,
   `scripts/`, and `.github/workflows/`).

@@ -1,242 +1,79 @@
 # Setup
 
-Use the repository launcher, `./scripts/bloodshot`, to build and render films. The
-[standalone CLI](#standalone-cli-macos-arm64-and-linux-x86_64) runs the viewer and manages its own updates.
-
 ## Install from source
 
-For Linux and Windows, start with the [Linux dependencies](#linux-headless) or
-[PowerShell instructions](#windows-x64-headless). On macOS 15+ with Apple Silicon,
-install Xcode Command Line Tools with C23 `#embed` support, then run:
+Upstream binaries omit this fork’s changes. Install the dependencies
+for your platform. Run the commands below from the repository root.
+On Windows, use the [PowerShell steps](#windows-x64-headless) instead.
 
 ```sh
 ./scripts/bloodshot setup
-./scripts/bloodshot verify copper_relay
+./scripts/bloodshot list
 ```
 
-Expect `CLEAN` across 150 frames. The first `verify` compiles the film.
-[Render a movie, open the preview or export a still](films.md#build-and-render).
-
-For Bloodshot 0.1.x, [add your film](../skills/bloodshot/references/first-film.md) to
-the checkout. A Git dependency on `src/` alone leaves out the local packages listed
-in [workspace.blood](../workspace.blood). Blood looks for `pkg/abi` before it can
-lock the dependency.
+On macOS 15+ with Apple Silicon, install Xcode Command Line Tools with C23
+`#embed` support. Use `setup --no-oidn` to skip Open Image Denoise.
 
 ## What setup installs
 
-`setup` runs [install-toolchain.sh](../scripts/install-toolchain.sh). It downloads the official
-[Blood 0.0.23 release](https://github.com/anomalyco/blood/releases/tag/v0.0.23)
-for `macos-arm64`, `linux-x86_64`, `linux-arm64` or `windows-x86_64` (plus the pinned `pkg/` source archive at
-[scripts/BLOOD_SHA](../scripts/BLOOD_SHA)), checks both archives' SHA-256 before extraction
-and caches them under `.toolchain/blood-0.0.23-<sha9>/`, where `<sha9>` is `$(cut -c1-9 scripts/BLOOD_SHA)`. The launcher finds `bin/blood` and `bin/std-store` there (on Windows, `bin/blood.exe` and `share/blood/std-store`, and `setup` then runs [windows-setup.ps1](../scripts/windows-setup.ps1) to stage native dependencies in `target\win`).
-The installer uses `curl` over HTTPS and falls back to `gh` if needed. Private mirrors
-can set `BLOODSHOT_TOOLCHAIN_REPO=owner/repo` and authenticate with `gh auth login` or `GH_TOKEN`.
-
-- **Packages.** If `pkg/` is absent, setup copies the 15 workspace packages
-  from the bundle. Native sources also include
-  headers from `pkg/ui/`. Treat the copy as read-only. Setup checks existing packages
-  for manifests and native headers, leaves them in place and rejects symlinks to package
-  directories. If your copy is incomplete or from a different revision, move it aside
-  and rerun setup. `setup --no-pkg` installs only the toolchain.
-- **Open Image Denoise (macOS arm64).** After installing the toolchain, `setup` runs
-  [install-oidn.sh](../scripts/install-oidn.sh) to download and SHA-256-verify the official
-  Metal-enabled [OIDN 2.5.1 release](https://github.com/RenderKit/oidn/releases/tag/v2.5.1)
-  into `~/.local/opt/oidn-2.5.1` (symlinked at `~/.local/opt/oidn`), because Homebrew's
-  `open-image-denoise` formula omits `libOpenImageDenoise_device_metal`. Skip it with
-  `./scripts/bloodshot setup --no-oidn` or `BLOODSHOT_SKIP_OIDN=1`, override the parent
-  directory with `BLOODSHOT_OIDN_PREFIX`, or point `BLOODSHOT_OIDN_LIB` at a specific dylib.
-- **Overrides.** `BLOOD_BIN` and `BLOOD_STD_STORE` take precedence over automatic
-  discovery. Keep the compiler and standard library together. See
-  [linked worktrees](../AGENTS.md#worktrees-builds-and-renders) to reuse a local installation.
-- **Upstream development.** `./scripts/bloodshot sync` replaces the packages and resets the
-  stores from a matching Blood checkout (`../blood` or `BLOOD_REPO`) at the revision in
-  [scripts/BLOOD_SHA](../scripts/BLOOD_SHA) (`v0.0.23`).
-
-Compiled films, project tools, performance tools, and `./scripts/bloodshot check`
-all run natively in Blood (plus minimal POSIX/bash glue).
-See the [command guides](README.md) for additional dependencies.
+Setup verifies and installs Blood 0.0.23 under `.toolchain/` and copies
+[pinned packages](../scripts/BLOOD_SHA) into `pkg/`. Keep them read-only.
+Use `--no-pkg` to skip the copy. Set `BLOOD_BIN` and `BLOOD_STD_STORE`
+together to use a matching local toolchain.
 
 ## Linux (headless)
 
-The `linux-x86_64` compiler requires x86-64-v3 (AVX2/BMI2) and glibc 2.27+.
-Tested on Arch x86-64 with RADV and Mesa software Vulkan. Install the Vulkan
-driver, Clang with C23 `#embed`, `glslc`, util-linux, FFmpeg
-8.0+ with development headers and zscale (8.1+ for ProRes `alpha_mode`
-metadata tagging and premultiplied-alpha detection), Wayland/XCB, xkbcommon, Fontconfig,
-HarfBuzz, FreeType, FriBidi, ICU headers, GLU, cairo, libpng, libexif, and zlib.
-Install Noto Sans, DejaVu Sans and Liberation Sans for the text fixtures.
-The launcher uses `scripts/fonts-linux.conf` unless `FONTCONFIG_FILE` is set.
-It also reads fonts from `$XDG_DATA_HOME/bloodshot/fonts`.
+The x86-64 compiler needs x86-64-v3 and glibc 2.27+.
 
-Extract [wgpu-native v29.0.1.1](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1)
-(`wgpu-linux-x86_64-release.zip`) so `include/webgpu/webgpu.h` and `lib/` sit
-directly under `~/.local/opt/wgpu-29` (for example
-`unzip wgpu-linux-x86_64-release.zip -d ~/.local/opt/wgpu-29`), or point
-`WGPU_HOME` (or `WGPU_NATIVE_DIR`) at that directory. Because Blood 0.0.23
-clears `CPATH` and `C_INCLUDE_PATH` when invoking the C compiler,
-`./scripts/bloodshot`, `./scripts/view`, `./scripts/measure` and
-`scripts/package-cli.sh` wrap `BLOOD_CC` via `target/wgpu-cc` to pass `-I` and
-`-L` directly, preferring `libwgpu_native.a` for relocatable binaries (and
-adding `-Wl,-rpath` only when only `libwgpu_native.so` is present).
+- Install Vulkan, Clang with C23 `#embed`, `glslc`, util-linux and FFmpeg 8+
+  with headers and zscale. Use 8.1+ for ProRes alpha metadata.
+- Install Wayland/XCB, xkbcommon, Fontconfig, HarfBuzz, FreeType, FriBidi,
+  ICU, GLU, Cairo, libpng, libexif and zlib development packages.
+- Install Noto Sans, DejaVu Sans and Liberation Sans.
+- Set `WGPU_HOME` to the extracted [wgpu-native v29.0.1.1](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1)
+  directory containing `include/webgpu/webgpu.h` and `lib/`.
 
-```sh
-./scripts/bloodshot setup
-./scripts/bloodshot verify copper_relay
-./scripts/bloodshot frame copper_relay f90 target/frame.png
-./scripts/bloodshot render copper_relay target/relay.mp4 --backend vaapi
-./scripts/bloodshot render copper_relay target/relay.mp4 --backend nvenc
-./scripts/bloodshot project init target/relay.mp4 -o target/edit.json --rate 60 --size 1920x1080
-./scripts/bloodshot project render target/edit.json --engine vulkan --codec h264_vaapi -o target/cut.mp4
-./scripts/bloodshot project render target/edit.json --engine vulkan --codec h264_nvenc -o target/cut-nvenc.mp4
-blood run tools/linux_proof.blood
-./scripts/bloodshot check
-```
-
-* VAAPI uses `/dev/dri/renderD128` through FFmpeg (AMD/Intel); `--backend nvenc`
-  (and project codecs `h264_nvenc` / `hevc_nvenc`) uses NVIDIA NVENC through
-  FFmpeg when a compatible NVIDIA driver and NVENC-enabled FFmpeg are present.
-  Omit the hardware flags for software encoding. The final frame crosses CPU
-  memory on both paths.
-* The Vulkan canvas draws text, images, video, triangles, particles and puppet
-  meshes, transforms and blends layers, and applies a lens and a linear-light
-  shutter. Some effects and grades still use CPU passes. The custom stamp path
-  translates the project's rectangular kernel subset to GLSL for `glslc`;
-  it doesn't compile arbitrary Metal programs.
-* `project preview` serves BGRA, PNG and JPEG over JSONL, and with
-  `--engine metal` (macOS only) short silent pieces of video:
-  `{"at":120,"frames":30,"out":"piece.mp4"}` writes fragmented 10-bit HEVC that
-  starts on a keyframe. Pieces can be made in any order; a web page appends them
-  to one `<video>` with `timestampOffset` set to `at / fps`. `--engine linear`
-  handles signed HALF EXR stills and sequences with matching progressive,
-  unrotated, constant-rate Rec.709 10-bit HEVC 4:2:0 MOV/MP4. This is a CPU
-  reference path; backwards seeks decode again from the start.
-* Known gaps include nested compositions, mesh surface tracks, adjustment and
-  matte layers, LUTs, pinned project fonts, linear optical glow and the full
-  SF Symbols catalog. See [unsupported features](../src/linux/unsupported.c).
-  The Linux tests cover output on this backend. The GPU timing target applies to macOS.
+Use `--backend vaapi` or `--backend nvenc` for supported hardware encoders.
 
 ## Windows x64 (headless)
 
-Windows support is experimental. Install Git for Windows, LLVM 19+ (with
-`lld-link`, `llvm-ar`, `llvm-dlltool` and `compiler-rt`), Visual Studio C++
-Build Tools (x64) and the Windows 10/11 SDK. Set `BLOOD_CC` to `clang.exe` if
-LLVM lives outside `C:\Program Files\LLVM` or Visual Studio's bundled LLVM.
-Custom stamps also require `glslc.exe` from the Vulkan SDK or shaderc. The host
-uses `pkg/ui/win` for DirectWrite and D3D12, and wgpu-native v29 for WGSL
-compute and post passes.
+Experimental. Install Git for Windows, LLVM 19+, Visual Studio C++ Build Tools
+(x64) and the Windows SDK. LLVM needs `lld-link`, `llvm-ar`, `llvm-dlltool`
+and `compiler-rt`. Set `BLOOD_CC` if setup cannot find Clang.
+Custom stamps need `glslc`.
 
-Run the one-command setup from the checkout in PowerShell (5.1 or 7):
+Run in PowerShell.
 
 ```powershell
 .\scripts\windows-setup.ps1
-.\scripts\bloodshot.cmd verify copper_relay
-.\scripts\bloodshot.cmd warmup
+.\scripts\bloodshot.cmd list
 ```
 
-Or run `.\scripts\bloodshot.cmd setup` (or `./scripts/bloodshot setup` in Git
-Bash), which installs `.toolchain/` via `install-toolchain.sh` and then chains
-`windows-setup.ps1`. Setup never changes global tools, the registry or your user
-`PATH`. It downloads and SHA-256-verifies:
+For Git Bash, run `source target/win/env.sh`. Keep `BLOOD_CACHE_DIR`
+outside the checkout.
 
-- Official `blood-0.0.23-windows-x86_64.zip` (`bin\blood.exe` and
-  `share\blood\std-store`),
-- The pinned `pkg/` snapshot at [scripts/BLOOD_SHA](../scripts/BLOOD_SHA) (all 9
-  top-level directories and 15 `package.blood` members, copied as real files
-  with no junctions or symlinks),
-- `wgpu-native` `v29.0.1.1` (MSVC x64 release),
-- `FFmpeg-Builds` `8.1.3` shared development build, regenerating short-format
-  COFF import libraries from `lib\*.def` with `llvm-dlltool` so `lld-link`
-  honors `/DELAYLOAD:` (allowing pure tests and `--version`/`--help` to run with
-  only `System32` on `PATH`), and
-- `zlib` `1.3.2`, compiled statically from source with `clang` (`/MD`) and
-  `llvm-ar` into `target\win\lib\zlib.lib`.
+| Option | Purpose |
+|---|---|
+| `-FfmpegLicense gpl` | Default. Includes software H.264 and HEVC. |
+| `-FfmpegLicense lgpl` | Use for CLI packaging. Choose NVENC or Media Foundation. |
+| `-BloodSource`, `-StdStore`, `-Packages`, `-FfmpegRoot`, `-ZlibRoot` | Use local dependencies. |
+| `-NoPkg` | Leave `pkg/` unchanged. |
+| `-Force` | Restage dependencies and packages. |
 
-Options and overrides:
-
-- `-FfmpegLicense gpl|lgpl` selects the pinned FFmpeg build. It defaults to
-  `gpl` for local development and tests because software H.264/HEVC encoding
-  uses `libx264`/`libx265`. Pass `-FfmpegLicense lgpl` for MIT-compatible DLL
-  redistribution when packaging the CLI (paired with `--backend nvenc` or
-  `--backend mf`).
-- `-BloodSource`, `-StdStore`, `-Packages`, `-FfmpegRoot` and `-ZlibRoot`
-  override individual downloads with local prefixes. `-Force` re-extracts and
-  re-stages `target\win` and `pkg/`; `-NoPkg` leaves `pkg/` untouched;
-  `-SkipVerify` skips the `deps_check.exe` and `DelayImport` check.
-- If you override `BLOOD_CACHE_DIR`, point it at a native Windows path outside
-  the checkout.
-
-Setup writes `target\win\env.ps1` and `target\win\env.sh` (both set `BLOOD_CC`
-and preserve caller-set `BLOOD_BIN` and `BLOOD_STD_STORE`). `bloodshot`,
-`scripts/view` and `scripts/measure` load `target/win/env.sh` automatically; to
-use the staged tools directly in Git Bash:
-
-```bash
-source target/win/env.sh
-./scripts/bloodshot render copper_relay target/relay.mp4 --from f12 --to f15 --frame-hashes
-```
-
-- **GPU backend selection.** Set `BLOODSHOT_WGPU_BACKEND` to `auto` (default),
-  `vulkan` or `d3d12`. `auto` prefers Vulkan so large WGSL and SPIR-V compute
-  shaders avoid FXC, while choosing D3D12 when it offers a higher-tier adapter
-  (using `dxcompiler.dll` when found on an absolute `PATH` entry and falling
-  back to FXC). Set `BLOODSHOT_GPU_INFO=1` (any set value) to log the selected
-  adapter and GPU diagnostics to stderr.
-- **Video encoding.** `--backend ffmpeg` uses software encoding (`libx264` /
-  `libx265`, requires the `gpl` FFmpeg build); `--backend nvenc` and
-  `--backend mf` select FFmpeg's NVIDIA or Media Foundation encoders
-  explicitly. They require a compatible driver and an FFmpeg build that exposes
-  the selected encoder. The project equivalents are `h264_nvenc`, `hevc_nvenc`,
-  `h264_mf` and `hevc_mf`.
-- **Linear EXR.** Use `--engine linear --codec exr` for signed scene-linear
-  sequences. This is the CPU reference path shared with Linux. The proof checks
-  ZIP/HALF under a Unicode path, shuffled resident seeks, byte-exact
-  preview/export and a shuttered title.
-- **Readback and path length.** The UI hands off BGRA through CPU readback, so a
-  shutter sample includes an upload. Keep the checkout path short on machines
-  without system long-path support.
-- **Current gaps.** `bloodshot frames` is unavailable on Windows (use
-  `review`), and `bloodshot update` plus published `windows-x64` release
-  downloads are not shipped yet.
+Set `BLOODSHOT_WGPU_BACKEND` to `auto`, `vulkan` or `d3d12`.
+Set `BLOODSHOT_WIN_OPT=none` to compare the original canvas path.
+Unsupported UI passes still use CPU readback.
+Use `review` for frame inspection. See [parallel export](../README.md#parallel-export)
+for the optional encoder.
 
 ## Standalone CLI (macOS arm64 and Linux x86_64)
 
-The signed, notarized macOS build and the ed25519-signed Linux build ship from
-[Anomaly Releases](https://anoma.ly/release/bloodshot/cli/stable.json). The
-[dev manifest](https://anoma.ly/release/bloodshot/cli/dev.json) lists the current dev build.
+Build with [package-cli.sh](../scripts/package-cli.sh). Use `macos-arm64`
+or `linux-x64` as the target.
 
 ```sh
-# macOS arm64 or Linux x86_64, direct install with an install.json receipt
-curl -fsSL https://anoma.ly/release/bloodshot/cli/stable/install | sh
-
-# Homebrew (macOS and Linux)
-brew install anomalyco/tap/bloodshot
-
-# Arch Linux
-yay -S bloodshot-bin
-
-# Windows uses source builds (published windows-x64 release downloads are not available yet)
-```
-
-`BLOODSHOT_INSTALL_CHANNEL=dev` selects the dev channel; `BLOODSHOT_INSTALL_DIR` overrides
-`~/.local/bin`. To build either binary locally, run the packaging script on that platform
-(it installs the toolchain first):
-
-```sh
-bash scripts/package-cli.sh --target macos-arm64 --version 0.0.0-local --channel dev --out target/bloodshot
-# or --target linux-x64 on Linux
+bash scripts/package-cli.sh --target linux-x64 --version 0.0.0-local --channel dev --out target/bloodshot
 ./target/bloodshot --version
-./target/bloodshot
-
-# On Windows x64 (Git Bash), package a local .zip with bloodshot.exe and runtime DLLs
-# (run scripts/windows-setup.ps1 -FfmpegLicense lgpl first for MIT-compatible redistribution):
-bash scripts/package-cli.sh --target windows-x64 --version 0.0.0-local --channel dev --out target/bloodshot-0.0.0-local-windows-x64.zip
 ```
 
-* `bloodshot --version` prints the stamped CLI version.
-* `bloodshot` or `bloodshot view` (optionally passing `--open PATH`, `--compare A B`,
-  `--playlist FILE`, `--size WxH`, `--headless`) launches the native desktop viewer from a
-  trusted directory.
-* `bloodshot update --check` checks the release manifest over HTTPS. `bloodshot update`
-  verifies the archive SHA-256 and, on macOS, the code signature or, on Linux, the ed25519
-  release signature, in a private temporary directory, then atomically replaces the
-  executable. It refuses package-manager-managed prefixes.
+On Windows, use `--target windows-x64` and a ZIP output path.

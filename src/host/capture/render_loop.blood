@@ -43,6 +43,7 @@ priv fn upload_scene_images(mut sh: ui.Window, target_4x: u64, images: [ImageSpe
         if !uploaded {
             fail err(ErrorKind.Host, "failed to upload image '${spec.path}' (${dec.width}x${dec.height}) into slot ${spec.slot}")
         }
+        if std.os.target_os() == 2u8 && target_4x == 0 { Host.canvas_ui_image(sh.host_handle(), spec.slot, dec.width, dec.height) }
     }
 }
 
@@ -63,6 +64,7 @@ pub fn CaptureShell.close(mut sh: CaptureShell) needs { ui.WindowHost, Host } {
         Host.canvas_4x_close(sh.target_4x)
         sh.target_4x = 0
     }
+    if std.os.target_os() == 2u8 { Host.canvas_ui_release(sh.host_handle()) }
     sh.window.close()
 }
 

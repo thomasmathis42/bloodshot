@@ -1,11 +1,6 @@
 # Editing and playback
 
-[Inspect a movie](#inspect-an-encoded-movie) ·
-[Edit a take](#edit-a-take-without-rebuilding) ·
-[Cut a timeline](#cut-a-live-shot-into-a-timeline) ·
-[Live stream-plate clips](#live-stream-plate-clips-macos-and-linux)
-
-Run these commands from the repository root after [setup](setup.md).
+Run commands from the repository root.
 
 ## Inspect an encoded movie
 
@@ -34,33 +29,13 @@ million frames and 40 megapixels per picture, with neither side over 8192 pixels
 For variable-rate footage, rotated phone video, other codecs or project comparisons,
 use `./scripts/bloodshot review cut.mp4 --around f180 --out strip.png --json`.
 
-The first call builds `target/bloodshot-frames` with the pinned Blood toolchain
-([scripts/install-toolchain.sh](../scripts/install-toolchain.sh), [scripts/BLOOD_SHA](../scripts/BLOOD_SHA)) and its standard library.
-This tool can build without `bloodshot sync` or a GPU. On macOS it uses Apple's
-built-in frameworks (AVFoundation, CoreMedia, CoreVideo, CoreGraphics, CoreText
-and ImageIO) for decoding, RGB conversion, PNG encoding and captions in one
-process, with no FFmpeg, ImageMagick or Homebrew packages required. On Linux it
-links FFmpeg 8+ (including libavfilter) and ImageMagick; for byte-exact Linux
-pixel comparisons, use the same FFmpeg version on both sides, because the `scale`
-filter changed how it places chroma samples in 9.1.
-
-The Linux x86-64 build expects FFmpeg 8+ development libraries in the system
-paths or under `/usr/local`, and Debian's `libmagickwand-6.q16-dev`. Windows
-users can use `review`. The standalone binary uses
-`assets/fonts/ibm-plex-mono-400.ttf` from the working directory for sheets; set
-`BLOODSHOT_FRAMES_FONT` to the font's full path when running it elsewhere. Run
-`blood run tools.frames_parity.main` with FFmpeg (including libx264) and ffprobe
-to compare test movies with `review` (byte-exact on Linux; bounded MAE and AAC
-peak tolerances on macOS for VideoToolbox chroma upsampling, AudioToolbox AAC
-rounding and CoreText caption rasterization).
+On Linux, install FFmpeg 8+ development libraries and ImageMagick.
+Match FFmpeg versions for pixel comparisons. On Windows, use `review`.
+Set `BLOODSHOT_FRAMES_FONT` to override the caption font.
 
 ## Edit a take without rebuilding
 
-A film that declares `FilmParams` (`src/host/commands/params.blood`) owns its editable controls.
-`src/examples/flagship/` ships `celadon` (which declares `FilmParams` such as `key_width` and
-`glaze`) and `copper_relay` (which declares none). The commands below use `<film>` as a
-placeholder for a parameterized film (for example, one exposing a `take` choice, a `return_hit`
-cue, a material roughness, and `camera.azimuth`).
+Use a scene that declares `FilmParams`.
 
 `params` lists control names, types, limits and current values. Pass edits on the command
 line with `--set` (or load a JSON object with `--params-json` / `BLOODSHOT_PARAMS`, where
@@ -86,12 +61,9 @@ playback (`src/project/media/live_take.blood`, below) run in Blood.
 
 ## Cut a live shot into a timeline
 
-The native project player can cut a registered `motion.take/1` producer like footage
-(register the executable, assets and render environment in `src/project/media/live_take.blood`). It copies the pose into the cut, so you can change
-the camera without editing the original take. The preview and export use the same
-[picture channel](../ARCHITECTURE.md#2-the-frame-pipeline). This path has been exercised
-on macOS and Linux. The Windows reader has been cross-compiled; native playback still
-needs a Windows check.
+Register a `motion.take/1` producer in `src/project/media/live_take.blood`.
+Preview and export share the [picture channel](../ARCHITECTURE.md#2-the-frame-pipeline).
+Keep the original take unchanged. Native Windows playback is unverified.
 
 ```sh
 ./scripts/bloodshot project init target/take.json -o target/edit.json --rate 60 --size 320x400
@@ -171,11 +143,9 @@ opening `shotA.blend` and `shotB.blend` as `shotA` and `shotB`, save this
   EXR layer, or `layers` to map pass roles (`shadow_mult`, `indirect_add`,
   `beauty`, `matte`) to EXR layer names. Slots sharing the same render settings
   share one cached multi-layer EXR per frame.
-* No daemon is spawned or stopped by Bloodshot. `BLOODSHOT_PLATE_RUNTIME_DIR` defaults to
-  `~/.stream-plate`. A missing session, wrong open file/scene, malformed reply or
-  timeout fails the request; failed renders are not replayed. Use
-  `bloodshot project freeze` to seal cached live stream-plate sources into portable
-  `plate.take/1` bundles before packaging.
+* Start the daemon separately. Use `BLOODSHOT_PLATE_RUNTIME_DIR` to
+  select its runtime directory. Session errors and timeouts fail the request.
+  Run `bloodshot project freeze` before packaging.
 
 Rendered EXRs live in the stream-plate daemon's persistent `ba-frames` store (`use_cache: true`)
 and are never deleted by Bloodshot. Freshness uses two tiers: a fast O(1)

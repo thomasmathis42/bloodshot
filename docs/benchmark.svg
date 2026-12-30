@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 490" width="900" height="490" role="img" aria-labelledby="title desc">
+  <title id="title">Full export time in seconds, lower is faster</title>
+  <desc id="desc">Wide and tall exports took 404.07 and 397.59 seconds with original Bloodshot, 85.14 and 78.36 with JavaScript, and 27.37 and 26.92 with optimized Bloodshot using P4.</desc>
+  <rect width="900" height="490" rx="15" fill="#111c2b"/>
+  <g font-family="Arial, Helvetica, sans-serif" fill="#f4f7fc">
+    <text x="32" y="46" font-size="28" font-weight="700">Full export time</text>
+    <text x="868" y="44" font-size="18" text-anchor="end" fill="#bccbde">Seconds · Lower is faster</text>
+    <path d="M32 68 H868 M32 248 H868 M32 427 H868" stroke="#354458"/>
+    <text x="32" y="101" font-size="20" font-weight="700">Wide</text>
+    <text x="868" y="101" text-anchor="end" fill="#53dfc1" font-size="18">14.76× as fast as original · 3.11× as fast as JavaScript</text>
+    <text x="32" y="141" font-size="18">Original Bloodshot</text>
+    <rect x="230" y="125" width="533.37" height="19" rx="3" fill="#8799b6"/>
+    <text x="868" y="141" text-anchor="end" font-size="19" font-weight="700" fill="#f4f7fc">404.07 s</text>
+    <text x="32" y="181" font-size="18">JavaScript</text>
+    <rect x="230" y="165" width="112.38" height="19" rx="3" fill="#f0b54d"/>
+    <text x="868" y="181" text-anchor="end" font-size="19" font-weight="700" fill="#f4f7fc">85.14 s</text>
+    <text x="32" y="221" font-size="18">Optimized Bloodshot</text>
+    <rect x="230" y="205" width="36.13" height="19" rx="3" fill="#36d1b2"/>
+    <text x="868" y="221" text-anchor="end" font-size="19" font-weight="700" fill="#53dfc1">27.37 s</text>
+    <text x="32" y="280" font-size="20" font-weight="700">Tall</text>
+    <text x="868" y="280" text-anchor="end" fill="#53dfc1" font-size="18">14.77× as fast as original · 2.91× as fast as JavaScript</text>
+    <text x="32" y="320" font-size="18">Original Bloodshot</text>
+    <rect x="230" y="304" width="524.82" height="19" rx="3" fill="#8799b6"/>
+    <text x="868" y="320" text-anchor="end" font-size="19" font-weight="700" fill="#f4f7fc">397.59 s</text>
+    <text x="32" y="360" font-size="18">JavaScript</text>
+    <rect x="230" y="344" width="103.44" height="19" rx="3" fill="#f0b54d"/>
+    <text x="868" y="360" text-anchor="end" font-size="19" font-weight="700" fill="#f4f7fc">78.36 s</text>
+    <text x="32" y="400" font-size="18">Optimized Bloodshot</text>
+    <rect x="230" y="384" width="35.53" height="19" rx="3" fill="#36d1b2"/>
+    <text x="868" y="400" text-anchor="end" font-size="19" font-weight="700" fill="#53dfc1">26.92 s</text>
+    <text x="32" y="465" font-size="17" fill="#bccbde">Historical runs · Silent video at 60 fps · Optimized export used P4</text>
+  </g>
+</svg>

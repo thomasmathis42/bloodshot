@@ -1,6 +1,6 @@
 # Follow the light to the display
 
-Compare a neutral ramp, a saturated red, a deep shadow and the brightest reflection. Keep three readings: the linear plate, the finished still and the decoded movie. Find the first place a value changes unexpectedly.
+Compare shadows, highlights, neutral tones and saturated red across the linear plate, final still and decoded video.
 
 ## Know which color you hold
 

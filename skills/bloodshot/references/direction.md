@@ -1,6 +1,6 @@
 # Make the consequence readable
 
-Draw the last frame that proves the point. Now draw the frame just before the change. In [Copper Relay](first-film.md#lesson-1-hear-the-contact), the lamp is dark, the receiving socket is empty and the pin has a clear path. A glowing socket in the opening frame would give the ending away.
+Draw the frames before and after the change. In [Copper Relay](first-film.md#lesson-1-hear-the-contact), the lamp stays dark until contact.
 
 ## Block the cut
 

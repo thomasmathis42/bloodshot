@@ -1,6 +1,6 @@
 # Extend the engine
 
-Read [the architecture](../../../ARCHITECTURE.md), [the gate](../../../AGENTS.md#the-gate), [the style guide](../../../docs/style.md) and [the glossary](../../../docs/GLOSSARY.md). Begin with one caller, one example input and one observation that would prove the change worked.
+Trace one input through one caller. Check the [architecture](../../../ARCHITECTURE.md), [tests](../../../AGENTS.md#the-gate), [style](../../../docs/style.md) and [glossary](../../../docs/GLOSSARY.md).
 
 ## Find the owner
 

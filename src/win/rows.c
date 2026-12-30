@@ -69,6 +69,7 @@ static unsigned cpu_budget(void) {
   static _Atomic unsigned cached;
   unsigned n = atomic_load_explicit(&cached, memory_order_relaxed);
   if (n) return n;
+  if (getenv("BLOODSHOT_STREAM")) return 2;
   unsigned detected = 0;
   DWORD_PTR proc_mask = 0, sys_mask = 0;
   if (GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask) && proc_mask)

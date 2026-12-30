@@ -1,16 +1,8 @@
 # Parallel Mac Render Farm (`render_macs`)
 
-`scripts/farm/render_macs` (backed by the standalone pure-Blood `tools/farm/`
-workspace, built on demand to `target/bloodshot-farm`) distributes a single
-pre-built macOS `bloodshot` executable across any number of local or remote
-Apple Silicon Macs over SSH. Worker machines do not need the Blood compiler,
-toolchain, or source checkout.
-
-Each worker renders batches using the film binary's native `--stills <dir> --at f0,f1,... --no-audio`
-interface (one scene bake per batch). Output PNGs are verified for PNG magic bytes
-and written atomically to `<out>/frame_000000.png` alongside a `manifest.json`
-summary. Remote staging directories are removed after each run unless `--keep-remote`
-is passed.
+Split a film across Macs with `scripts/farm/render_macs`.
+Use weighted blocks for uniform costs or a queue when frame times vary.
+Use `--dry-run` before sending assets.
 
 ## Quick start
 
@@ -43,8 +35,6 @@ Create `fleet.json`:
     "host": "render@mac-01.example",
     "weight": 1.0,
     "port": 22,
-    "ssh_key": "~/.ssh/id_ed25519",
-    "oidn_lib": "/opt/oidn/lib/libOpenImageDenoise.dylib",
     "env": {
       "BLOODSHOT_DENOISE_AUX": "prefilter"
     }
@@ -130,8 +120,7 @@ repeating them.
   audio folders under `assets/` are rejected unless `--allow-audio` is passed.
   `--no-audio` is appended automatically to the film binary invocation; mux and
   master final audio locally.
-- **Cleanup:** remote staging defaults to `/tmp/bloodshot-farm-<run_id>` and is
-  validated as a normalized, safe subpath before `rm -rf`.
+- The launcher validates the remote staging directory before cleanup.
 
 ## Running tests
 

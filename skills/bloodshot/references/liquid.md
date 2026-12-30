@@ -1,6 +1,6 @@
 # Follow a drop
 
-Pick a visible parcel. Track it from reservoir to jet, ligament, free flight, contact, spread and final wet mark. At each handoff identify who owns the volume. A splash becomes implausibly heavy if the airborne parcel lands twice.
+Track the same volume from launch to impact. Count each droplet once.
 
 ## Pick the surface
 

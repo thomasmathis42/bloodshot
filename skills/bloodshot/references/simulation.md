@@ -1,6 +1,6 @@
 # Record the action once
 
-Choose the model by what the camera can disprove. A visible gap needs a contact solve. A spark in the distance may only need a birth time, an arc and a fade. Keep the seed and solver clock independent of the requested output frames.
+Match simulation detail to the shot. Keep the seed and solver clock independent of output frames.
 
 1. Construct the rest geometry and supports. Write down length, time, gravity and axes. Start early enough to settle the initial pose.
 2. Advance once in a fixed order. Record poses, velocities, contacts and stable event IDs. Drive changes in material, fragments and [foley](sound.md) from the same events.

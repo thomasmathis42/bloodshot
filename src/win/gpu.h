@@ -35,6 +35,7 @@
 #include <webgpu/wgpu.h>
 #include "../mac/err_shared.h"
 #include "png_write.h"
+#include "pool.h"
 
 static void draw(void *ctx, void *device, void *encoder, void *target,
                  uint32_t w, uint32_t h);
@@ -47,6 +48,11 @@ typedef struct {
   WGPUDevice device;
   WGPUQueue queue;
   WGPUTexture texture;
+  WGPUTextureView texture_view;
+  WGPUCommandEncoder batch_enc;
+  WGPUBuffer stage;
+  uint64_t stage_off, stage_cap;
+  bool clear_on_draw;
   WGPUBuffer read;
   uint64_t read_size;
   uint8_t *ui; // the flush that armed a pass, kept for canvas_ui_done
@@ -298,23 +304,8 @@ static void win_describe_adapter(WinCandidate *c, WGPUBackendType fallback) {
            c->software ? " CPU" : "", comp);
   wgpuAdapterInfoFreeMembers(info);
 }
-static bool win_probe_backend(WinCandidate *out, WGPUInstanceBackend mask,
-                              WGPUBackendType backend, WGPUDx12Compiler compiler,
-                              const char *dxc_path, char *err, size_t err_cap) {
-  *out = (WinCandidate){0};
-  WGPUInstance instance = win_create_instance(mask, compiler, dxc_path);
-  if (!instance) {
-    bs_err_set(err, err_cap, "cannot create a wgpu-native instance");
-    return false;
-  }
-  WGPUAdapter adapter = win_request_adapter(instance, backend, err, err_cap);
-  if (!adapter) { wgpuInstanceRelease(instance); return false; }
-  out->instance = instance;
-  out->adapter = adapter;
-  out->dxc = compiler == WGPUDx12Compiler_Dxc && dxc_path && dxc_path[0];
-  win_describe_adapter(out, backend);
-  return true;
-}
+#include "adapter_select.h"
+
 static bool win_probe_d3d12(WinCandidate *out, char *err, size_t err_cap) {
   char dxc_path[BS_MEDIA_PATH_MAX];
   if (win_find_dxc(dxc_path, sizeof dxc_path) &&
@@ -452,14 +443,23 @@ bool bs_win_wgpu_borrow(WGPUInstance *instance, WGPUDevice *device, WGPUQueue *q
 bool bs_win_wgpu(WGPUDevice *device, WGPUQueue *queue) {
   return bs_win_wgpu_borrow(NULL, device, queue, NULL, NULL, 0, NULL, 0);
 }
+#include "batch.h"
 static void win_release_frame(void) {
+  win_flush();
+  if (win.texture_view) wgpuTextureViewRelease(win.texture_view);
   if (win.texture)
     wgpuTextureRelease(win.texture);
+  if (win.stage)
+    wgpuBufferRelease(win.stage);
   if (win.read)
     wgpuBufferRelease(win.read);
   free(win.ui);
   free(win.pad);
+  win.texture_view = NULL;
   win.texture = NULL;
+  win.stage = NULL;
+  win.stage_off = win.stage_cap = 0;
+  win.clear_on_draw = false;
   win.read = NULL;
   win.ui = win.pad = NULL;
   win.read_size = win.ui_len = win.pad_len = 0;
@@ -483,6 +483,13 @@ static bool win_target(uint32_t w, uint32_t h) {
   if (!win.texture) {
     bs_err_set(frame.error, sizeof frame.error,
                "cannot create the Windows canvas texture");
+    return false;
+  }
+  win.texture_view = wgpuTextureCreateView(win.texture, NULL);
+  if (!win.texture_view) {
+    win_release_frame();
+    bs_err_set(frame.error, sizeof frame.error,
+               "cannot create the Windows canvas texture view");
     return false;
   }
   win.w = w;
@@ -511,6 +518,7 @@ static bool win_upload(const uint8_t *px, uint32_t w, uint32_t h) {
       memcpy(win.pad + (size_t)y * stride, px + (size_t)y * tight, tight);
     src = win.pad;
   }
+  if (!win_flush()) return false;
   WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
   dst.texture = win.texture;
   WGPUTexelCopyBufferLayout layout = WGPU_TEXEL_COPY_BUFFER_LAYOUT_INIT;
@@ -520,19 +528,63 @@ static bool win_upload(const uint8_t *px, uint32_t w, uint32_t h) {
   wgpuQueueWriteTexture(win.queue, &dst, src, (size_t)bytes, &layout, &size);
   return true;
 }
-static bool win_submit(void) {
+// `source` records a pass's own picture when no UI flush was uploaded.
+static bool win_submit(bool (*source)(WGPUCommandEncoder)) {
+  win.owner = UINT_MAX;
+  if (win_batch_on()) {
+    WGPUCommandEncoder encoder = win_encoder();
+    if (!encoder) {
+      win.clear_on_draw = false;
+      return false;
+    }
+    bool ok = !source || source(encoder);
+    if (!ok) {
+      if (!frame.error[0])
+        bs_err_set(frame.error, sizeof frame.error,
+                   "cannot record the Windows canvas commands");
+      wgpuCommandEncoderRelease(win.batch_enc);
+      win.batch_enc = NULL;
+      win.stage_off = 0;
+      win.clear_on_draw = false;
+      return false;
+    }
+    draw(NULL, win.device, encoder, win.texture, frame.w, frame.h);
+    win.clear_on_draw = false;
+    if (frame.error[0]) {
+      if (win.batch_enc) {
+        wgpuCommandEncoderRelease(win.batch_enc);
+        win.batch_enc = NULL;
+      }
+      win.stage_off = 0;
+      return false;
+    }
+    win.owner = selected;
+    return true;
+  }
   WGPUCommandEncoder encoder =
       wgpuDeviceCreateCommandEncoder(win.device, NULL);
   if (!encoder) {
     bs_err_set(frame.error, sizeof frame.error,
                "cannot create the Windows canvas encoder");
+    win.clear_on_draw = false;
+    return false;
+  }
+  bool ok = !source || source(encoder);
+  if (!ok) {
+    win.clear_on_draw = false;
+    if (!frame.error[0])
+      bs_err_set(frame.error, sizeof frame.error,
+                 "cannot record the Windows canvas commands");
+    wgpuCommandEncoderRelease(encoder);
     return false;
   }
   draw(NULL, win.device, encoder, win.texture, frame.w, frame.h);
+  win.clear_on_draw = false;
   WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, NULL);
   wgpuCommandEncoderRelease(encoder);
   if (commands) {
     wgpuQueueSubmit(win.queue, 1, &commands);
+    win_pool_submitted();
     wgpuCommandBufferRelease(commands);
     wgpuDevicePoll(win.device, false, NULL);
     if (win.instance) wgpuInstanceProcessEvents(win.instance);
@@ -540,26 +592,31 @@ static bool win_submit(void) {
     bs_err_set(frame.error, sizeof frame.error,
                "cannot finish the Windows canvas commands");
   }
-  return frame.error[0] == 0;
+  if (frame.error[0] != 0) return false;
+  win.owner = selected;
+  return true;
 }
-static bool win_pump(void) {
-  if (!frame.armed)
-    return true;
+static bool win_begin(void) {
   frame.armed = false;
   if (frame.aborted)
     return false;
   if (!win_ensure())
     return false;
   // Surface any earlier asynchronous wgpu error before starting this pass.
-  wgpuDevicePoll(win.device, false, NULL);
-  if (win.instance) wgpuInstanceProcessEvents(win.instance);
+  if (!win.batch_enc) {
+    wgpuDevicePoll(win.device, false, NULL);
+    if (win.instance) wgpuInstanceProcessEvents(win.instance);
+  }
   if (frame.error[0])
     return false;
   if (!frame.w || !frame.h ||
       (uint64_t)frame.w * frame.h > (uint64_t)SIZE_MAX / 4u)
     return false;
-  uint64_t n = 4ull * frame.w * frame.h;
   if (!win_target(frame.w, frame.h)) return false;
+  return true;
+}
+static bool win_ui_reserve(void) {
+  uint64_t n = 4ull * frame.w * frame.h;
   if (win.ui_len < n) {
     uint8_t *next = realloc(win.ui, (size_t)n);
     if (!next) {
@@ -569,14 +626,21 @@ static bool win_pump(void) {
     win.ui = next;
     win.ui_len = n;
   }
+  return true;
+}
+static bool win_pump(void) {
+  if (!frame.armed)
+    return true;
+  if (!win_begin() || !win_ui_reserve())
+    return false;
+  uint64_t n = 4ull * frame.w * frame.h;
   if (win_ui_pixels(win.ui, n) != n) {
     bs_err_set(frame.error, sizeof frame.error, "cannot read back the Windows UI frame");
     return false;
   }
   if (!win_upload(win.ui, frame.w, frame.h))
     return false;
-  win.owner = selected;
-  return win_submit();
+  return win_submit(NULL);
 }
 // A headless pass is owed to the next UI flush; run it from canvas_ui_done.
 // Shutter pipelines and buffers are prepared lazily inside draw() after the
@@ -619,24 +683,23 @@ static bool win_read(uint8_t *out, uint64_t n, uint32_t w, uint32_t h) {
       return false;
     }
   }
-  WGPUCommandEncoder encoder =
-      wgpuDeviceCreateCommandEncoder(win.device, NULL);
+  WGPUCommandEncoder encoder = win_encoder();
   if (!encoder)
     return false;
-  WGPUTexelCopyTextureInfo src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-  src.texture = win.texture;
-  WGPUTexelCopyBufferInfo dst = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
-  dst.buffer = win.read;
-  dst.layout.bytesPerRow = stride;
-  dst.layout.rowsPerImage = h;
-  WGPUExtent3D extent = {w, h, 1};
-  wgpuCommandEncoderCopyTextureToBuffer(encoder, &src, &dst, &extent);
-  WGPUCommandBuffer commands = wgpuCommandEncoderFinish(encoder, NULL);
-  wgpuCommandEncoderRelease(encoder);
-  if (!commands)
+  if (frame.output_pending && gpu.output) {
+    wgpuCommandEncoderCopyBufferToBuffer(encoder, gpu.output, 0, win.read, 0, size);
+  } else {
+    WGPUTexelCopyTextureInfo src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    src.texture = win.texture;
+    WGPUTexelCopyBufferInfo dst = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+    dst.buffer = win.read;
+    dst.layout.bytesPerRow = stride;
+    dst.layout.rowsPerImage = h;
+    WGPUExtent3D extent = {w, h, 1};
+    wgpuCommandEncoderCopyTextureToBuffer(encoder, &src, &dst, &extent);
+  }
+  if (!win_flush())
     return false;
-  wgpuQueueSubmit(win.queue, 1, &commands);
-  wgpuCommandBufferRelease(commands);
   WinRequest *r = calloc(1, sizeof *r);
   if (!r)
     return false;

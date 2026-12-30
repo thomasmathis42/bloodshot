@@ -1,6 +1,6 @@
 # Two shots you can change
 
-Use the repository root after [setup](../../../docs/setup.md). The [launcher](../../../scripts/bloodshot) finds films by short name. Both **Copper Relay** and **Celadon** ship in the film list, and both lessons generate all their inputs.
+After [setup](../../../docs/setup.md), run the [launcher](../../../scripts/bloodshot) from the repository root. Both examples generate their inputs.
 
 ## Lesson 1: hear the contact
 

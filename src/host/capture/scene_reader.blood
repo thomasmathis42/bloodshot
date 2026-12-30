@@ -13,7 +13,13 @@ pub linear struct SceneReader {
     priv window: CaptureShell
     priv eval: EvalHarness
     priv post: PostScratch
+    /// Submitted and not yet collected, oldest first.
+    priv flying: Vec<FlyingFrame>
 }
+
+/// One frame the GPU is still finishing, and the ticket of its readback.
+@derive(Copy)
+priv struct FlyingFrame { frame: u64, ticket: u64 }
 
 pub fn SceneReader.open<Rig: Painter>(scene: Scene<Rig>, spec: CanvasSpec) -> SceneReader
     needs { ui.WindowHost, Host } fails { Error } {
@@ -23,12 +29,73 @@ pub fn SceneReader.open<Rig: Painter>(scene: Scene<Rig>, spec: CanvasSpec) -> Sc
         spec, window: move window
         eval: EvalHarness.for_spec(scene.tl, spec)
         post: PostScratch.new()
+        flying: []
     }
 }
 
 pub fn SceneReader.close(move reader: SceneReader) needs { ui.WindowHost, Host } {
-    let SceneReader { window, spec: _, eval: _, post: _ } = move reader
+    let SceneReader { window, flying, spec: _, eval: _, post: _ } = move reader
+    if std.os.target_os() == 2u8 {
+        for item in flying { Host.canvas_read_cancel(item.ticket) }
+    }
     window.close()
+}
+
+/// How many frames `submit` may leave with the GPU. One means there is nothing to gain from it: use `read_bgra`.
+pub fn SceneReader.max_in_flight(reader: SceneReader) -> u64 needs { Host } {
+    let _ = reader
+    if std.os.target_os() == 2u8 { std.num.max<u64>(Host.canvas_read_slots(), 1) } else { 1 }
+}
+
+/// Render `frame` like `read_bgra`, but do not wait for its pixels: `collect_frame` hands them over later, so the CPU
+/// can draw the next frame while the GPU finishes this one. Windows only.
+pub fn SceneReader.submit<Rig: Painter>(
+    mut reader: SceneReader, scene: Scene<Rig>, frame: u64, blur: BlurConfig,
+) needs { ui.WindowHost, Host } fails { Error } {
+    if std.os.target_os() != 2u8 { fail err(ErrorKind.Host, "split readback needs Windows") }
+    if reader.flying.len() >= reader.max_in_flight() {
+        fail err(ErrorKind.Host, "frame $frame: ${reader.flying.len()} frames already in flight")
+    }
+    let spec = reader.spec
+    let no_view = CameraView3D {}
+    try {
+        reader.render(scene, frame, blur, no_view)?
+        let ticket = Host.canvas_read_submit(spec.width_px.to_u64().to_u32(), spec.height_px.to_u64().to_u32())
+        if ticket == 0 {
+            fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas, "GPU canvas BGRA8 readback failed"))
+        }
+        reader.flying.push(FlyingFrame { frame, ticket })
+    } catch {
+        Error { kind, detail } => fail err(kind, "frame $frame: $detail")
+    }
+}
+
+/// The pixels of the oldest submitted frame, and which frame that is. A failed frame is given up, not retried.
+priv fn collect_frame(mut reader: SceneReader, mut dst: [u8]) -> u64 needs { Host } fails { Error } {
+    if reader.flying.len() == 0 {
+        fail err(ErrorKind.Host, "no frame in flight to collect")
+    }
+    if dst.len != reader.spec.frame_bytes() {
+        fail err(ErrorKind.Host, "scene reader needs ${reader.spec.frame_bytes()} bytes, got ${dst.len}")
+    }
+    let oldest = try { reader.flying.remove(0)? } catch {
+        std.NotFound { .. } => fail err(ErrorKind.Host, "no frame in flight to collect")
+    }
+    if std.os.target_os() == 2u8 && Host.canvas_read_collect(oldest.ticket, mut dst) == 0 {
+        fail err(ErrorKind.Host, "frame ${oldest.frame}: ${host_err_text(HostErrorChannel.Canvas, "GPU canvas BGRA8 readback failed")}")
+    }
+    oldest.frame
+}
+
+/// Deliver only an explicitly reserved frame to the Windows stream.
+priv fn SceneReader.collect_stream(mut reader: SceneReader) needs { Host } fails { Error } {
+    if std.os.target_os() != 2u8 { fail err(ErrorKind.Host, "stream needs Windows") }
+    let oldest = try { reader.flying.remove(0)? } catch {
+        std.NotFound { .. } => fail err(ErrorKind.Host, "no frame in flight to stream")
+    }
+    if Host.stream_collect(oldest.ticket, oldest.frame) == 0 {
+        fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas, "stream collect failed"))
+    }
 }
 
 pub fn SceneReader.read_bgra<Rig: Painter>(
@@ -55,13 +122,29 @@ pub fn SceneReader.read_negative<Rig: Painter>(
 pub fn SceneReader.read_view<Rig: Painter>(
     mut reader: SceneReader, scene: Scene<Rig>, frame: u64, blur: BlurConfig, view: CameraView3D, mut dst: [u8],
 ) needs { ui.WindowHost, Host } fails { Error } {
-    reader.eval.stage.scene3d.capture_view = view
     let spec = reader.spec
+    reader.eval.stage.scene3d.capture_view = view
     let total = total_frames_for(scene.duration_ns, spec.fps)
     if frame >= total { fail err(ErrorKind.Cli, "source frame $frame outside [0,$total)") }
     if dst.len != spec.frame_bytes() {
         fail err(ErrorKind.Host, "scene reader needs ${spec.frame_bytes()} bytes, got ${dst.len}")
     }
+    try {
+        reader.render(scene, frame, blur, view)?
+        canvas_read_into(spec, mut dst)?
+    } catch {
+        Error { kind, detail } => fail err(kind, "frame $frame: $detail")
+    }
+}
+
+/// Draw the frame and leave it finished on the GPU canvas.
+priv fn SceneReader.render<Rig: Painter>(
+    mut reader: SceneReader, scene: Scene<Rig>, frame: u64, blur: BlurConfig, view: CameraView3D,
+) needs { ui.WindowHost, Host } fails { Error } {
+    reader.eval.stage.scene3d.capture_view = view
+    let spec = reader.spec
+    let total = total_frames_for(scene.duration_ns, spec.fps)
+    if frame >= total { fail err(ErrorKind.Cli, "source frame $frame outside [0,$total)") }
     let samples = match blur.mode {
         .Fixed { samples } => samples
         .Auto => {
@@ -72,10 +155,31 @@ pub fn SceneReader.read_view<Rig: Painter>(
     // Even an identical request owes this caller its own pixels.
     let prev_hash: Option<FrameHash> = .None
     let req = FrameRenderSpec { output: spec, frame, n_sub: samples, blur }
-    try {
-        let _ = render_frame_gpu(scene, req, mut reader.window, mut reader.eval, mut reader.post, mut prev_hash)?
-        canvas_read_into(spec, mut dst)?
-    } catch {
-        Error { kind, detail } => fail err(kind, "frame $frame: $detail")
+    let _ = render_frame_gpu(scene, req, mut reader.window, mut reader.eval, mut reader.post, mut prev_hash)?
+}
+
+/// A worker claims output indices from the shared writer. Only the writer
+/// encodes them, in order. A full ring asks us to finish the oldest copy.
+priv fn render_windows_stream<Rig: Painter>(
+    scene: Scene<Rig>, spec: CanvasSpec, first: u64, end: u64, blur: BlurConfig,
+) needs { ui.WindowHost, Host } fails { Error } {
+    if std.os.target_os() != 2u8 { fail err(ErrorKind.Host, "stream needs Windows") }
+    let reader = SceneReader.open(scene, spec)?
+    defer { reader.close() }
+    let depth = reader.max_in_flight()
+    if depth < 2 || Host.stream_open(spec.width_px.to_u64().to_u32(), spec.height_px.to_u64().to_u32(),
+        spec.fps.to_u64().to_u32(), first, end, depth) != 1 {
+        fail err(ErrorKind.Encode, "cannot open the shared stream, check size, rate and readback slots")
+    }
+    defer { Host.stream_close() }
+    let more = true
+    while more || reader.flying.len() > 0 {
+        while more && reader.flying.len() < depth {
+            let frame = Host.stream_take()
+            if frame == 18446744073709551614u64 { break }
+            if frame >= end { more = false; break }
+            reader.submit(scene, frame, blur)?
+        }
+        if reader.flying.len() > 0 { reader.collect_stream()? }
     }
 }

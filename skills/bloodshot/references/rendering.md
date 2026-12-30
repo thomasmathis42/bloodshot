@@ -1,6 +1,6 @@
 # Noise, fireflies and slow frames
 
-Measure a bright edge, a quiet shadow and the fastest move. Keep one fixed-budget reference. Compare the same frame and a short run of adjacent frames. A clean still can hide crawling noise.
+Compare the same frames at a fixed budget. Check edges, shadows and fast motion across adjacent frames.
 
 ## Change one cost at a time
 
@@ -41,15 +41,11 @@ The compacted adaptive path refines groups of pixels in waves, using nearby erro
 
 `Trace3D.denoise_passes` controls spatial à-trous filtering (0–6). `coverage_filter` helps mixed pixels on the final spatial pass. For [temporal reconstruction](../../../src/host/ffi/history3d.blood), `Temporal3D` uses its own `spatial_passes` and a bounded history of up to twelve earlier exposures. Check a cold seek over a cut and disocclusion.
 
-For [Open Image Denoise](../../../src/mac/pathtrace_resolve_mac.m) on supported Metal hardware, set `BLOODSHOT_DENOISE=oidn`. OIDN **replaces** the spatial à-trous passes (`Trace3D.denoise_passes`) rather than stacking after them, so frames are not double-filtered (it is skipped only on viewer batch/draft and temporal warmup). When `denoise_passes > 0`, OIDN recombines `albedo × diffuse + specular` (using `Temporal3D`'s resolved buffers when active) together with the `split_glass` / key-light front-reflection buffer before denoising, so `split_glass` reflections are retained; at `denoise_passes == 0`, it denoises the combined plate and enables the albedo and normal guides automatically. A nonempty `BLOODSHOT_OIDN_LIB` must point to the **library file**. A failed override stops the load. Otherwise the loader tries `libOpenImageDenoise.dylib` in the following order:
-
-1. `~/.local/opt/oidn/lib/` (installed by `./scripts/bloodshot setup` on macOS arm64)
-2. `~/.local/opt/oidn-2.5.1/lib/`
-3. `/opt/homebrew/opt/open-image-denoise/lib/` (skipped if it lacks `libOpenImageDenoise_device_metal*.dylib`)
-4. `/Applications/Blender.app/Contents/Resources/lib/` (fallback if already present)
-5. The dynamic loader's search path, using the bare filename.
-
-If only a CPU-only build is found, the loader fails with a hint to run `./scripts/bloodshot setup` (or set `BLOODSHOT_OIDN_LIB`).
+On Metal, set `BLOODSHOT_DENOISE=oidn` to use [Open Image Denoise](../../../src/mac/pathtrace_resolve_mac.m).
+It replaces the spatial filter. At zero denoise passes it uses the combined plate
+with albedo and normal guides. Otherwise it first recombines the lighting passes.
+Set `BLOODSHOT_OIDN_LIB` to the library file. An invalid override stops loading.
+Run `./scripts/bloodshot setup` to install the Metal build.
 
 ```sh
 BLOODSHOT_DENOISE=oidn BLOODSHOT_DENOISE_QUALITY=balanced \
@@ -129,6 +125,6 @@ Use a fresh directory per exposure: another capture at the same tick overwrites 
 ```
 
 - **Mode (pick one):** `--frames SPEC`, `--still AT`, `--crop SPEC` or `--pick SPEC`. `--format png|exr|both` sets expected outputs (defaults to `png`, or `both` with `--negative`).
-- **CAS & staging:** `--remote-cache DIR` (env `BLOODSHOT_FARM_CAS`, default `~/.cache/bloodshot/cas`), `--cas-max-gb N` (default 40, `0` = unlimited), `--no-cas`, `--auto-assets` (add `--source` or `--allow-audio` as needed), `--asset-dir DIR` and `--manifest PATH`.
+- **CAS & staging:** `--remote-cache DIR` (env `BLOODSHOT_FARM_CAS`), `--cas-max-gb N` (default 40, `0` = unlimited), `--no-cas`, `--auto-assets` (add `--source` or `--allow-audio` as needed), `--asset-dir DIR` and `--manifest PATH`.
 - **Forwarding & wrapping:** `--set NAME=VALUE` (repeatable), `--exec-prefix CMD` (env `BLOODSHOT_FARM_EXEC_PREFIX`, wraps only the render phase), `--audio PATH` (muxes a mastered WAV when paired with `--mux` and `--fps`; generate it without rendering video via `./target/<film> --audio-out out.wav`, also useful with `--chunk k/N --no-audio`). `--params-json <PATH|JSON>` is wired in `FilmCli` (`run_cli` and `FilmParams.apply_cli_overrides` apply `BLOODSHOT_PARAMS < --params-json < --set`). `--aov` is forwarded verbatim and not defined by `FilmCli`, so pass `BLOODSHOT_AOV` via `--env KEY=VAL` for standard films.
 - **Strict `--resume`:** skips an output only when every expected file passes PNG `IEND` / EXR v2 header checks and any `.sha256` sidecar matches.

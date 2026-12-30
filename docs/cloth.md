@@ -171,12 +171,3 @@ through blank fabric.
 [src/project/tracking/pin_track.blood](../src/project/tracking/pin_track.blood)). Each ordinary
 grid fits within `4,194,304` words, and all pins including dense height/gain
 planes share a `16,777,216`-word render bank.
-
-Evaluation notes live in `perf/`:
-[correspondence](../perf/cloth-correspondence.md),
-[tracking](../perf/cloth-tracking.md),
-[mattes](../perf/cloth-matte.md),
-[materials](../perf/cloth-materials.md),
-[depth](../perf/cloth-depth.md),
-[visibility](../perf/cloth-visibility.md) and
-[registration](../perf/cloth-registration.md).

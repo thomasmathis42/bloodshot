@@ -24,7 +24,7 @@ Run `./scripts/bloodshot setup` at the repository root after checking [platform 
 |---|---|
 | Make a first shot | [Copper Relay and Celadon](references/first-film.md) · [fast iteration, takes, `sheet`, `AssetCache`](references/iteration.md) |
 | Stage an action or a loop | [BeatGrid, Seq, spacing and springs](references/direction.md) · [acting, rigs and lip sync](references/acting.md) |
-| Set kinetic type, UI or a diagram | [TextReveal, `.ttc`/`.otc` faces, PanelSpec/TextSpec, ShapePath, Stage.surface, LayerTransform, InkWater, OpticalBeam](references/graphics.md) |
+| Draw type and graphics | [Graphics](references/graphics.md) and [type effects](references/type-effects.md) |
 | Frame or focus a move | [CameraRig, MacroLens, Camera3D, roll and shutter](references/camera.md) · [CPU scout](references/iteration.md#give-a-film-controls) · [shot calculator](scripts/shot) |
 | Model a hero prop | [Mesh3D builders, hard-surface ops, QuadMesh, splines, ribbons, KdTree3D, SdfGrid, DynamicMesh3D, Paint3D and glTF](references/geometry.md) · [grooms, growth and sphere clouds](references/geometry.md#hair-foliage-and-particles) |
 | Paint a surface | [20 OpenPBR recipes, shader-time Weathering/AO/triplanar, Tex2D & text-to-texture, swatches, noise and Vol3D/Medium3D](references/materials.md) · [direct, HDR and R16 textures](references/materials.md#images-and-hdr-textures) · [23 MaterialMasks3D slots](references/materials.md#pack-the-maps) |

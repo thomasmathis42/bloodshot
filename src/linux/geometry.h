@@ -9,6 +9,7 @@ typedef struct {
   WGPUTexture source;
   uint32_t count, kind;
   float uniform[8];
+  WGPUBuffer packet; // vertices already on the GPU, instead of `vertices`
 } Draw;
 typedef struct {
   WGPURenderPipeline pipelines[5];
@@ -20,9 +21,18 @@ typedef struct {
 enum { Filtered = 2048 }; // WGSL filtered layer source
 static _Thread_local Geometry drawings[ChildMax+1];
 #define geometry (drawings[selected])
+static void free_job(Draw *job) {
+  free(job->vertices);
+  if (job->packet) {
+#ifdef _WIN32
+    win_pool_hold(job->packet, false);
+#endif
+    wgpuBufferRelease(job->packet);
+  }
+}
 static void clear_jobs(void) {
   for (unsigned i = 0; i < geometry.count; i++)
-    free(geometry.jobs[i].vertices);
+    free_job(&geometry.jobs[i]);
   geometry.count = geometry.particles = geometry.index_count = 0;
   free(geometry.indices);
   geometry.indices = NULL;
@@ -33,6 +43,9 @@ static void clear_pipelines(void) {
       wgpuRenderPipelineRelease(geometry.pipelines[i]);
     geometry.pipelines[i] = NULL;
   }
+#ifdef _WIN32
+  win_pool_release();
+#endif
   if (geometry.plate)
     wgpuTextureRelease(geometry.plate);
   geometry.plate = NULL;
@@ -104,8 +117,20 @@ static bool mesh_layer(const TriInst *src, uint64_t n) {
     if (src[i].meta[0] != UINT32_MAX || (src[i].meta[1] & UI_FLAG_OVERLAY))
       return fail("oversized mesh cannot include clipped or overlay triangles");
   }
-  Draw job = {.kind=3, .count=n, .vertices=malloc(n*sizeof(*src)),
-              .uniform={0,0,0,0,frame.w,frame.h}};
+  Draw job = {.kind=3, .count=n, .uniform={0,0,0,0,frame.w,frame.h}};
+#ifdef _WIN32
+  // The queue copies the packet now: no second copy has to live until the draw.
+  if (gpu.device && win.queue) {
+    job.packet = win_pool_lease(gpu.device, win.queue, src, n*sizeof(*src),
+                                WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst);
+    win_pool_hold(job.packet, true);
+  }
+  if (job.packet) {
+    geometry.jobs[geometry.count++] = job;
+    return true;
+  }
+#endif
+  job.vertices = malloc(n*sizeof(*src));
   if (!job.vertices) return fail("cannot allocate project triangle packet");
   memcpy(job.vertices, src, n*sizeof(*src));
   geometry.jobs[geometry.count++] = job;
@@ -154,6 +179,10 @@ static WGPURenderPipeline pipeline_for(unsigned kind) {
   return geometry.pipelines[kind];
 }
 static WGPUBuffer upload(const void *data, size_t n, WGPUBufferUsage usage) {
+#ifdef _WIN32
+  WGPUBuffer leased = win_pool_lease(gpu.device, win.queue, data, n, usage | WGPUBufferUsage_CopyDst);
+  if (leased) return leased;
+#endif
   WGPUBuffer b = buffer(gpu.device, n, usage | WGPUBufferUsage_CopyDst);
   if (b) {
     WGPUQueue q = wgpuDeviceGetQueue(gpu.device);
@@ -195,8 +224,9 @@ static bool render_geometry(WGPUCommandEncoder enc, WGPUTexture target,
   e[0].binding = 0;
   e[0].buffer = upload(d.uniform, sizeof d.uniform, WGPUBufferUsage_Uniform);
   e[1].binding = d.kind == 3 ? 4 : d.source ? 5 : 1;
-  e[1].buffer =
-      upload(d.vertices, d.count * (warp ? 16 : 64), WGPUBufferUsage_Storage);
+  if (d.packet) wgpuBufferAddRef(d.packet);
+  e[1].buffer = d.packet ? d.packet
+      : upload(d.vertices, d.count * (warp ? 16 : 64), WGPUBufferUsage_Storage);
   e[2].binding = 2;
   e[2].textureView = plate;
   e[3].binding = 3;
@@ -207,17 +237,31 @@ static bool render_geometry(WGPUCommandEncoder enc, WGPUTexture target,
   bool ok = false;
   if (!e[0].buffer || !e[1].buffer || (warp && (!plate || !ib)) || (d.source && !plate))
     goto done;
-  WGPUBindGroupDescriptor bg = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-  bg.entries = e;
-  bg.entryCount = warp ? 4 : d.source ? 3 : 2;
-  bg.layout = wgpuRenderPipelineGetBindGroupLayout(pipe, 0);
-  WGPUBindGroup group = wgpuDeviceCreateBindGroup(gpu.device, &bg);
-  wgpuBindGroupLayoutRelease(bg.layout);
+  WGPUBindGroup group = NULL;
+#ifdef _WIN32
+  if (d.kind == 3)
+    group = win_pool_mesh_bg(gpu.device, pipe, e[0].buffer, e[1].buffer);
+#endif
+  if (!group) {
+    WGPUBindGroupDescriptor bg = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    bg.entries = e;
+    bg.entryCount = warp ? 4 : d.source ? 3 : 2;
+    bg.layout = wgpuRenderPipelineGetBindGroupLayout(pipe, 0);
+    group = wgpuDeviceCreateBindGroup(gpu.device, &bg);
+    wgpuBindGroupLayoutRelease(bg.layout);
+  }
   if (!group)
     goto done;
   WGPURenderPassColorAttachment a = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+#ifdef _WIN32
+  bool borrowed_view = target == win.texture && win.texture_view != NULL;
+  a.view = borrowed_view ? win.texture_view : wgpuTextureCreateView(target, NULL);
+  a.loadOp = (warp || d.source || win.clear_on_draw) ? WGPULoadOp_Clear : WGPULoadOp_Load;
+  win.clear_on_draw = false;
+#else
   a.view = wgpuTextureCreateView(target, NULL);
   a.loadOp = (warp || d.source) ? WGPULoadOp_Clear : WGPULoadOp_Load;
+#endif
   a.storeOp = WGPUStoreOp_Store;
   a.clearValue = (WGPUColor){0};
   WGPURenderPassDescriptor rp = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
@@ -237,7 +281,11 @@ static bool render_geometry(WGPUCommandEncoder enc, WGPUTexture target,
     wgpuRenderPassEncoderRelease(pass);
     ok = true;
   }
+#ifdef _WIN32
+  if (!borrowed_view) wgpuTextureViewRelease(a.view);
+#else
   wgpuTextureViewRelease(a.view);
+#endif
   wgpuBindGroupRelease(group);
 done:
   if (ib)
@@ -271,7 +319,7 @@ static bool render_source(WGPUCommandEncoder encoder, WGPUTexture target) {
   if (done == geometry.count) clear_jobs();
   else if (done) {
     for (unsigned i = 0; i < done; ++i)
-      free(geometry.jobs[i].vertices);
+      free_job(&geometry.jobs[i]);
     geometry.count -= done;
     memmove(geometry.jobs, geometry.jobs+done, geometry.count*sizeof(Draw));
   }

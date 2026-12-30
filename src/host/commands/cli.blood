@@ -252,6 +252,13 @@ priv fn run_cli_render<Rig: Painter>(
     std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, ui.WindowHost, Host, TextHost
 } fails { Error } {
     let (start_f, end_f) = shot_range(scene, spec, opts_cli)?
+    if std.os.target_os() == 2u8 && render_path == ":windows-stream:" {
+        if !no_audio || !resolved.no_verify || opts_cli.frame_hashes || opts_cli.transparent || resolved.print_roll {
+            fail err(ErrorKind.Cli, "the shared frame stream requires a verified silent opaque export")
+        }
+        render_windows_stream(scene, spec, start_f, end_f, blur)?
+        return
+    }
     let audio_skip_ns: u64 = if start_f > 0 { frame_to_ns(start_f, spec.fps) } else { 0 }
     let backend = match resolved.backend {
         Option.Some(pb) => if opts_cli.backend == "auto" { pb } else { parse_backend(opts_cli.backend)? }

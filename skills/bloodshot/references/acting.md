@@ -1,6 +1,6 @@
 # Give the subject a thought
 
-Pick a verb: notices, resists, tries to hide, gives up. A lamp can do this. Draw its decision, most committed pose and result as three silhouettes. Add the pose between them that explains how the weight moved.
+Draw the decision, action and result as silhouettes. Add a pose that shows the weight shift.
 
 ## A deceptively heavy button
 

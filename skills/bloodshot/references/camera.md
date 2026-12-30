@@ -1,6 +1,6 @@
 # Camera, focus and shutter
 
-Name the thing a move reveals. Keep a fixed view as a reference. If a pan weakens the contact, let the subject travel through the frame.
+Compare each camera move with a fixed view. Keep the contact visible.
 
 ## Pick the projection
 

@@ -283,6 +283,11 @@ pub extern service Host {
     ) -> u64
         = "bloodshot_canvas_try_batch"
     fn canvas_ui_done() = "bloodshot_canvas_ui_done"
+    /// Tell the Windows canvas about each upload into a headless window, and when that window closes (`direct_ui.h`).
+    @target(os: "windows")
+    fn canvas_ui_image(ui_host: u64, slot: u32, w: u32, h: u32) = "bloodshot_canvas_ui_image"
+    @target(os: "windows")
+    fn canvas_ui_release(ui_host: u64) = "bloodshot_canvas_ui_release"
     fn canvas_mesh_complete() -> u64 = "bloodshot_canvas_mesh_complete"
     fn canvas_arm_hud() -> u64 = "bloodshot_canvas_arm_hud"
     fn canvas_puppet(vertices: [PuppetVertex], indices: [u32]) -> u64 = "bloodshot_canvas_puppet"
@@ -298,6 +303,24 @@ pub extern service Host {
         width: u32,
         height: u32,
     ) -> u64 = "bloodshot_canvas_read_bgra"
+    @target(os: "windows")
+    fn stream_open(w: u32, h: u32, fps: u32, first: u64, end: u64, depth: u64) -> u64 = "bloodshot_stream_open"
+    @target(os: "windows")
+    fn stream_take() -> u64 = "bloodshot_stream_take"
+    @target(os: "windows")
+    fn stream_collect(ticket: u64, frame: u64) -> u64 = "bloodshot_stream_collect"
+    @target(os: "windows")
+    fn stream_close() = "bloodshot_stream_close"
+    /// Split `canvas_read_bgra` (`src/win/readback.h`). `canvas_read_slots` is how many frames may be in
+    /// flight, 0 when switched off; `canvas_read_submit` returns a ticket, 0 on failure.
+    @target(os: "windows")
+    fn canvas_read_slots() -> u64 = "bloodshot_canvas_read_slots"
+    @target(os: "windows")
+    fn canvas_read_submit(width: u32, height: u32) -> u64 = "bloodshot_canvas_read_submit"
+    @target(os: "windows")
+    fn canvas_read_collect(ticket: u64, mut out: [u8]) -> u64 = "bloodshot_canvas_read_collect"
+    @target(os: "windows")
+    fn canvas_read_cancel(ticket: u64) = "bloodshot_canvas_read_cancel"
     fn canvas_read_preview(
         mut out: [u8],
         width: u32,

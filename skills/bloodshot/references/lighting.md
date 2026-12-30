@@ -1,6 +1,6 @@
 # Light a shape, then a finish
 
-Lock exposure, framing and grade. Start with one broad key, a plain material and a floor. The shadow should tell you which edge bears the weight. Add a card only where the outline vanishes. Put the material back. Now look at the shape of the reflection.
+Lock exposure, framing and grade. Test one key light on a plain surface. Check contact shadows before adding fill.
 
 ## Pick the source
 

@@ -1,6 +1,6 @@
 # Model the part the light touches
 
-Start at the nearest view. Mark a known length, the outline, the support and the edge that catches the light. Draw a section through that edge. The underside of [Celadon](../examples/celadon.blood) has a recess, a bearing foot at Y = 0 and a floor above it. Those three decisions survive a change of light.
+Check scale, silhouette and contact in the closest shot. In [Celadon](../examples/celadon.blood), the foot rests at Y = 0.
 
 ## Choose the construction
 

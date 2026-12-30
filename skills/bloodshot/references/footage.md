@@ -1,6 +1,6 @@
 # Edit and track a plate
 
-Keep the original sound, frame timestamps, orientation, pixel aspect and color tags. A title over a shot lives on the output clock. A painted mark on a passing bus lives on the bus's recorded exposure. Hold the mark through repeated pictures, even if the editor delivers more frames per second.
+Preserve audio, timestamps, orientation, pixel aspect and color tags. Time titles to the output. Keep tracked marks tied to source frames.
 
 ## Choose the timeline
 

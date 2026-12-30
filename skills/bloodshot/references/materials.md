@@ -1,6 +1,6 @@
 # Give the surface a scale
 
-A nick on the outline needs geometry. A dent bends a reflected stripe. A pore below a pixel changes its width. Check a neutral model, then color, then relief under the same moving light. If the highlight stays painted in place, inspect the color map.
+Check geometry, color and relief under the same moving light. Use geometry for silhouette changes.
 
 ## Start with a recipe
 

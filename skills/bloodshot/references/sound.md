@@ -1,6 +1,6 @@
 # Put the sound on the cause
 
-Watch once in silence. Mark the source of each sound, the first visible cause, the intended audible onset and the moment quiet should return. Listen again with just the defining transient. Does it still land on the action?
+Mark the visible cause, sound onset and end. Listen to the attack alone to check sync.
 
 ## Spot a contact
 

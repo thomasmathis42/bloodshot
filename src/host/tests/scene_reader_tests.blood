@@ -1,0 +1,197 @@
+/// `SceneReader.submit` and `collect_frame`: the split readback must give the pixels and the order of `read_bgra`.
+namespace bloodshot
+
+@derive(Copy)
+priv struct Slide { shade: u32 }
+
+impl Painter for Slide {
+    fn draw(rig: Slide, sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let f = sample.t_ns / 16_666_666
+        let at = (f % 40).to_f32()
+        v.stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            let black = ui.Color.from_rgb(0u32, 1.0)
+            let red = ui.Color.from_rgb(rig.shade, 1.0)
+            let _ = draw_panel(mut v, "base", ui.Rect.new(0.0, 0.0, 64.0, 32.0), 0.0, black, black, 0.0, 0.0)
+            stage.layer_begin(v, bloodshot.gpu.LayerTransform.identity().faded(0.5))
+            let _ = draw_panel(mut v, "card", ui.Rect.new(at, 4.0, 9.0, 9.0), 0.0, red, red, 0.0, 0.0)
+            stage.layer_end(v)
+        }
+    }
+}
+
+priv fn slide_scene(w: u32, h: u32) -> Scene<Slide> {
+    let spec = CanvasSpec { width_px: EvenPx(w), height_px: EvenPx(h), scale: .OneX, ..CanvasSpec.hd1080p60() }
+    Scene<Slide> {
+        title: "Slide", spec, duration_ns: NS_PER_S, rig: Slide { shade: 0xff0000u32 }
+        tl: CompiledTimeline.empty(NS_PER_S), audio: []
+    }
+}
+
+priv fn one_tap() -> BlurConfig { BlurConfig { mode: .Fixed { samples: SubSamples(1u8) }, dither: false } }
+
+priv fn differs(a: [u8], b: [u8]) -> bool {
+    for i in 0..a.len { if a[i] != b[i] { return true } }
+    false
+}
+
+/// Every frame through both paths, with as many in flight as the reader allows, and reads mixed in between.
+priv fn compare_paths(w: u32, h: u32) needs { ui.WindowHost, Host } fails { Error } {
+    let scene = slide_scene(w, h)
+    let reader = SceneReader.open(scene, scene.spec)?
+    let failure: Option<Error> = try { compare_with(mut reader, scene)?; .None } catch { e => .Some(e) }
+    reader.close()
+    if failure is .Some(e) { fail e }
+}
+
+priv fn compare_with(mut reader: SceneReader, scene: Scene<Slide>) needs { ui.WindowHost, Host } fails { Error } {
+    let n = scene.spec.frame_bytes()
+    let a = std.buf.filled<u8>(n, 0u8)
+    let b = std.buf.filled<u8>(n, 0u8)
+    let c = std.buf.filled<u8>(n, 0u8)
+    let most = reader.max_in_flight()
+    let next: u64 = 3
+    for f in 3u64..15 {
+        while next < 15 && next < f + most { reader.submit(scene, next, one_tap())?; next += 1 }
+        let over = try { if next == f + most { reader.submit(scene, next, one_tap())?; false } else { true } } catch { Error { .. } => true }
+        assert over
+        let pa = std.buf.slice_mut<u8>(mut a, 0, n)
+        assert collect_frame(mut reader, mut pa)? == f
+        // A plain read between a submit and its collect must not disturb either.
+        let pb = std.buf.slice_mut<u8>(mut b, 0, n)
+        reader.read_bgra(scene, f, one_tap(), mut pb)?
+        assert !differs(std.buf.slice<u8>(a, 0, n), std.buf.slice<u8>(b, 0, n))
+        let pc = std.buf.slice_mut<u8>(mut c, 0, n)
+        reader.read_bgra(scene, f + 1, one_tap(), mut pc)?
+        assert differs(std.buf.slice<u8>(a, 0, n), std.buf.slice<u8>(c, 0, n))
+    }
+}
+
+test "bloodshot.capture: split reads return the pixels of read_bgra, in order, at two sizes" {
+    if std.os.target_os() != 2u8 { return }
+    provide { ui.WindowHost, Host } {
+        // 64 pixels fill a padded 256-byte row exactly; 50 do not.
+        compare_paths(64u32, 32u32)?
+        compare_paths(50u32, 34u32)?
+    }
+}
+
+test "bloodshot.capture: a reader closes with frames in flight and refuses a frame outside the film or a short buffer" {
+    if std.os.target_os() != 2u8 { return }
+    provide { ui.WindowHost, Host } {
+        for _ in 0..3u64 {
+            let scene = slide_scene(64u32, 32u32)
+            let reader = SceneReader.open(scene, scene.spec)?
+            let n = scene.spec.frame_bytes()
+            let a = std.buf.filled<u8>(n, 0u8)
+            let refused = try {
+                let _ = collect_frame(mut reader, mut std.buf.slice_mut<u8>(mut a, 0, n))?
+                false
+            } catch { Error { .. } => true }
+            let outside = try { reader.submit(scene, 60, one_tap())?; false } catch { Error { .. } => true }
+            let ready = try { reader.submit(scene, 5, one_tap())?; true } catch { Error { .. } => false }
+            let short = try {
+                let _ = collect_frame(mut reader, mut std.buf.slice_mut<u8>(mut a, 0, n - 4))?
+                false
+            } catch { Error { .. } => true }
+            let again = try { reader.submit(scene, 6, one_tap())?; true } catch { Error { .. } => false }
+            reader.close()
+            assert refused && outside && ready && short && again
+        }
+        // The next reader starts clean.
+        compare_paths(64u32, 32u32)?
+    }
+}
+
+test "bloodshot.capture: closing one reader does not cancel another reader's in-flight tickets" {
+    if std.os.target_os() != 2u8 { return }
+    provide { ui.WindowHost, Host } {
+        let scene = slide_scene(64u32, 32u32)
+        let n = scene.spec.frame_bytes()
+        let got = std.buf.filled<u8>(n, 0u8)
+        let ref_px = std.buf.filled<u8>(n, 0u8)
+
+        // Order 1: submit on first, close second, collect on first and compare with read_bgra.
+        let r1 = SceneReader.open(scene, scene.spec)?
+        defer { r1.close() }
+        let r2 = SceneReader.open(scene, scene.spec)?
+        let sent7 = try { r1.submit(scene, 7, one_tap())?; true } catch { Error { .. } => false }
+        r2.close()
+        assert sent7
+        let f1 = collect_frame(mut r1, mut std.buf.slice_mut<u8>(mut got, 0, n))?
+        r1.read_bgra(scene, 7, one_tap(), mut std.buf.slice_mut<u8>(mut ref_px, 0, n))?
+        assert f1 == 7
+        assert !differs(std.buf.slice<u8>(got, 0, n), std.buf.slice<u8>(ref_px, 0, n))
+
+        // Order 2: submit on second, close first, collect on second and compare with read_bgra.
+        let r3 = SceneReader.open(scene, scene.spec)?
+        let r4 = try { SceneReader.open(scene, scene.spec)? } catch {
+            e => { r3.close(); fail e }
+        }
+        defer { r4.close() }
+        let sent9 = try { r4.submit(scene, 9, one_tap())?; true } catch { Error { .. } => false }
+        r3.close()
+        assert sent9
+        let f2 = collect_frame(mut r4, mut std.buf.slice_mut<u8>(mut got, 0, n))?
+        r4.read_bgra(scene, 9, one_tap(), mut std.buf.slice_mut<u8>(mut ref_px, 0, n))?
+        assert f2 == 9
+        assert !differs(std.buf.slice<u8>(got, 0, n), std.buf.slice<u8>(ref_px, 0, n))
+
+        // Three-slot limit across two readers: closing the second frees only its slot.
+        let ra = SceneReader.open(scene, scene.spec)?
+        defer { ra.close() }
+        if ra.max_in_flight() >= 3 {
+            ra.submit(scene, 1, one_tap())?
+            ra.submit(scene, 2, one_tap())?
+            let rb = SceneReader.open(scene, scene.spec)?
+            let third = try { rb.submit(scene, 3, one_tap())?; true } catch { Error { .. } => false }
+            let full = try { ra.submit(scene, 4, one_tap())?; false } catch { Error { .. } => true }
+            rb.close()
+            assert third && full
+            // Closing rb freed slot 3 while keeping ra's tickets 1 and 2 intact.
+            ra.submit(scene, 4, one_tap())?
+            for want in [1u64, 2u64, 4u64] {
+                let got_f = collect_frame(mut ra, mut std.buf.slice_mut<u8>(mut got, 0, n))?
+                ra.read_bgra(scene, want, one_tap(), mut std.buf.slice_mut<u8>(mut ref_px, 0, n))?
+                assert got_f == want
+                assert !differs(std.buf.slice<u8>(got, 0, n), std.buf.slice<u8>(ref_px, 0, n))
+            }
+
+        }
+    }
+}
+
+test "bloodshot.capture: repeated short-buffer collects preserve pending ticket and allow 3 valid frames" {
+    if std.os.target_os() != 2u8 { return }
+    provide { ui.WindowHost, Host } {
+        let scene = slide_scene(64u32, 32u32)
+        let reader = SceneReader.open(scene, scene.spec)?
+        defer { reader.close() }
+        let n = scene.spec.frame_bytes()
+        let buf = std.buf.filled<u8>(n, 0u8)
+        let ref_px = std.buf.filled<u8>(n, 0u8)
+
+        reader.submit(scene, 10, one_tap())?
+        for _ in 0..4u64 {
+            let rejected = try {
+                let _ = collect_frame(mut reader, mut std.buf.slice_mut<u8>(mut buf, 0, n - 4))?
+                false
+            } catch { Error { .. } => true }
+            assert rejected
+        }
+        // Pending ticket 10 must still be intact; collect it and then submit/collect 3 valid frames.
+        let f10 = collect_frame(mut reader, mut std.buf.slice_mut<u8>(mut buf, 0, n))?
+        reader.read_bgra(scene, 10, one_tap(), mut std.buf.slice_mut<u8>(mut ref_px, 0, n))?
+        assert f10 == 10
+        assert !differs(std.buf.slice<u8>(buf, 0, n), std.buf.slice<u8>(ref_px, 0, n))
+
+        for want in [11u64, 12u64, 13u64] {
+            reader.submit(scene, want, one_tap())?
+        }
+        for want in [11u64, 12u64, 13u64] {
+            let got_f = collect_frame(mut reader, mut std.buf.slice_mut<u8>(mut buf, 0, n))?
+            reader.read_bgra(scene, want, one_tap(), mut std.buf.slice_mut<u8>(mut ref_px, 0, n))?
+            assert got_f == want
+            assert !differs(std.buf.slice<u8>(buf, 0, n), std.buf.slice<u8>(ref_px, 0, n))
+        }
+    }
+}

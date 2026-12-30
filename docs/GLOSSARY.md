@@ -1,13 +1,6 @@
-# Bloodshot Canonical Glossary & Naming Rubric
+# Bloodshot glossary
 
-Status: **normative** (`0.1.0` contract; completed `0.1.0` renames and `0.2`-planned renames are labeled in §5–§6).  
-Inherits [Blood style and naming](https://github.com/anomalyco/blood/blob/dev/docs/style.md) in full. Where this file is silent, Blood's `docs/style.md` wins.
-
-> **Reading this in `0.1.0`:** Items marked **planned for `0.2`** below are **not yet renamed in `0.1.0`** — specifically the `*3D` suffix drop (`Mesh3D`, `Material3D`, etc.), `pkg/math` `Vec3`/`Transform` replacing `V3`/`Transform3D`, `Scene<T>` → `Film<P>` and `Scene3D` → `Scene`, and `namespace bloodshot.{character,project}` dropping `Perf*`/`Proj*` (public `Aether`/`Bisque`/`Kite` codenames are already cleared and enforced in `0.1.0`). Call the live `0.1.0` names (see [skills/bloodshot/](../skills/bloodshot/SKILL.md) and the §6 table) in `0.1.0` code.
-
-> **Rule of thumb:** One concept = one word across types, namespaces, folders, CLI flags, JSON schemas, docs, and errors. If a doc needs *"X is not Y"*, rename the code instead of adding a disclaimer.
-
----
+Use one name for each concept across source, schemas and docs.
 
 ## 1. Bounded Contexts & Shared Kernel
 
@@ -100,7 +93,7 @@ Use **`Owner.Companion`** (dotted) when a type belongs to one real owner type (`
 | `Report` | Read-only QA/measurement output | If `≤ 64` B | `AudioReport`, `ClearanceReport`, `CompareReport` |
 | `Cache` | Memoized / baked output indexed by key or `t` | No | `FluidCache`, `ClothCache`, `RigidCache`, `AssetCache` |
 
-**Parameters, not "knobs":** Say *parameter* / *parameters* (and *option* / *options* for per-call defaulted choices), matching Houdini, Blender, Unreal, Remotion, Rust, and Swift (`Params`, `Options`, `Config`, `Spec`). Avoid Nuke-specific "knob"/"knobs" or "dials" in types, docs, and comments (the literal `blood lint` rule name `banned_knob_name` is the only exception).
+Use *parameter* for a live control and *option* for a per-call choice.
 
 **Banned suffixes on `pub` types:** `*Opts`, `*Cfg`, `*Ctx`, `*Ctrl`, `*Err`, `*Problem`, `*Info`, `*Bank`, `*Manager`, `*Handler`, `*Helper`, `*Util`, `*Type` (use `Kind`), `*V2`/`*V3` (version numbers belong only in quoted wire literals like `"BKU1"`), and `*3D` on inherently 3D nouns.
 
@@ -132,18 +125,8 @@ Use **`Owner.Companion`** (dotted) when a type belongs to one real owner type (`
 
 ## 5. Naming Decisions
 
-Each naming fork below is locked to a single choice aligned with Blood's style guide, alongside the rejected alternative and why it was skipped.
-
-| # | Fork | **Locked decision** | Status | Rejected alternative (1-line why) |
-|---|---|---|---|---|
-| 1 | `*3D` / `*2D` suffix policy (125 `*3D` vs 8 `*2D`) | **Drop `*3D` on inherently 3D nouns** (`Mesh`, `Material`, `Groom`, `Volume`, `Camera`, `Light`, `SdfGrid`, `Daylight`, `Wrap`). Keep `2D` only to disambiguate a true pair (`Camera2D`, `Field2D`, `Color2D`, `Mask2D`, `Transform2D`). | Planned for `0.2` (not yet renamed in `0.1.0`; `SdfGrid` done) | Keep `*3D` everywhere — stutters on `HairKnot3D`, `Burl3D`, `SunDisk3D`, and even `UV3D` (a 2D coord!). |
-| 2 | `V3` vs `Vec3` | **Adopt `pkg/math` directly** (`math.{Vec2, Vec3, Vec4, Quat, Mat4, Transform}`, `f32`, `@repr(C)`). Add `DVec3` (`f64`) only for precision solvers. Delete `V3`, `Transform3D`, and `performance/math3.blood`. | Planned for `0.2` (not yet renamed in `0.1.0`) | Keep `V3` — violates `style.md` §1.5, duplicates `pkg/math` already in `workspace.blood`, reads like a version tag. |
-| 3 | Codenames (`Aether`, `Bisque`, `Kite`, `Marrow`, `bm_`) | **Plain domain nouns; freeze wire magic bytes.** `Aether` → `CoupledPlume`, live EXR stream plate → `StreamPlate` (keep `"BKU1"` literal frozen in codec), `Bisque` → `Ceramic`, `Kite` → `ProxyBody` (`mannequin.blood` already exists), `Marrow` → **delete** (0 refs), `bm_` → `bs_`. | ✅ Done for `pub` `.blood` API in `0.1.0` (`banned_codename` enforced; `"BKU1"` magic, `bloodshot_*` C externs, `src/mac/pathtrace_aether*`, and `Kite_Skin` GLB node stay frozen); `kBm*` → `kBs*` ✅ done | Keep codenames as brand flavor — forces readers and agents to search the repo to learn what they mean. |
-| 4 | `performance` vs `character` vs `mocap` | **`src/character/` (`namespace bloodshot.character`)**, dropping all 150 `Perf*` and 686 `perf_*` prefixes. (`src/project/` gets `namespace bloodshot.project`, dropping 91 `Proj*` and 1,915 `proj_*`.) | Folders ✅ done in `0.1.0`; `namespace bloodshot.{character,project}` & dropping `Perf*`/`Proj*` planned for `0.2` (not yet renamed in `0.1.0`) | `mocap` is too narrow (excludes IK, puppet, skinning, visemes); `performance` collides with `perf/` speed benchmarks. |
-| 5 | `stage2d` vs `stage` (and `scene3d` vs `scene`) | **`src/stage/` (`Stage`, 2D/2.5D) and `src/scene/` (`Scene`, 3D).** One word across folder, type, and docs. | Folders ✅ done in `0.1.0`; `Scene3D` → `Scene` planned for `0.2` | `stage2d/` + `scene3d/` — redundant once `Scene<T>` becomes `Film<P>` and `Stage` is strictly 2D/2.5D. |
-| 6 | `MotionHost` / `MotionCli` / `MotionVerdict` | **`Host`**, **`FilmCli`**, **`Verdict`**, and `MotionReport` → **`priv struct VertexMotionReport`** (`ClearanceReport` already belongs to `check_mesh_clearance`). `TextMetricsHost` → **`TextHost`**. | ✅ Done in `0.1.0` | `NativeHost` — redundant; `Host` matches `std.sys.Host` and finishes the `blood-motion` → `bloodshot` rename. |
-| 7 | `Scene<T>` / `Rig` / `Shot` / `Track` | **`Film<P>`** (was `Scene<T>`), **`Scene`** (was `Scene3D`), **`Model`** (was `shot.Rig`), **`Rig`** (character only), **`Lens.Framing`** (was `camera.Shot`), **`Channel`** (was `core/track`), **`Tracker`** (was `src/track`). | Planned for `0.2` (not yet renamed in `0.1.0`) | Keep overloaded nouns — forces constant disambiguation across 4 `Rig`s, 5 `Track`s, and 2 `Scene`s. |
-
+Use domain names. Keep wire identifiers stable. The table below distinguishes
+current names from planned changes.
 ---
 
 ## 6. Mechanical Rename Table
@@ -206,14 +189,5 @@ Each naming fork below is locked to a single choice aligned with Blood's style g
 **Live and enforced in `0.1.0`:** `0` warnings and `0` `advice` (only `unwired_export` within the shrinking ratchet cap is permitted).
 
 ### 7.2 `tools/lexicon.blood` (pure-Blood, `std`-only, live and enforced via `--check`)
-Scans `src/` and `tools/` (skipping `pkg/`, `target/`, comments, strings, raw strings, multi-line shaders, and `${...}` interpolations so embedded MSL, WGSL, and C never false-positive). `tools/lexicon.blood --check` is **live and enforced** for the `0.1.0` rules (banned suffixes, retired `pub` codenames via `banned_codename`, `.None` variants, leaked `pub` items in `*_tests.blood`, trailing semicolons, folder breadth `≤ 25` — currently max 21 in `src/`, zero `foo/foo.blood`, and plural `*_tests.blood` naming), exiting `1` on any violation. `--strict` additionally checks deep nesting, 2–4 letter `priv fn` prefixes / `*3D` suffixes, and standalone `V3` (planned for `0.2` alongside the arity and sentinel rules below):
-
-1. **Banned `pub` type suffixes:** `Opts`, `Cfg`, `Ctx`, `Ctrl`, `Err`, `Problem`, `Info`, `Bank`, `Manager`, `Handler`, `Helper`, `Util`, `Type`, `V2`..`V9`, `3D` (allowlist empty; `2D` allowed only for the 5 disambiguated pairs: `Camera2D`, `Field2D`, `Color2D`, `Mask2D`, `Transform2D`).
-2. **Banned `pub` type prefixes & retired codenames:** `Perf`, `Proj`, `Motion`, `Aether`, `Bisque`, `Kite`, `Marrow`, `LayerXform`, `TokGeom`, `Vol3D`, `SdfGridV2`, `Wrap2D`, `Wrap3D`, `V3` (exact).
-3. **Banned `pub fn` patterns:** `get_*` (except `get`), `of_*`, `make_*`, `*_opt`, `*_opts`, `*_cfg`, `*_ex`, `*_v2`, `*_fast`, `*_fail`, `*_spec`, `*_view`, `*_begin`/`*_end` (outside `priv` or `extern service`).
-4. **Banned `.None` enum variants:** any `pub` or `priv` `enum` declaring a variant literally named `None`.
-5. **Banned `pub` declarations in test files:** any `pub struct|enum|trait|fn|const` in `*_tests.blood`, and any file matching `*_tests_*.blood` or `*_test.blood`.
-6. **Banned 2–4 letter `priv fn` file-scope prefixes:** any free `priv fn <p>_*` where `<p>` is 2–4 lowercase chars, appears `≥ 3` times in a file, and is not in a small allowlist of real English verbs/domain words (`is`, `has`, `set`, `add`, `sub`, `mul`, `div`, `min`, `max`, `new`, `run`, `put`, `pop`, `map`, `mix`, `dot`, `read`, `load`, `save`, `emit`, `push`, `find`, `from`, `into`, `pack`, `draw`, `fill`, `trim`, `skip`, `sort`, `copy`, `open`, `step`, `eval`, `wrap`, `clip`, `blur`, `bake`, `join`, `hash`, `next`, `prev`, `take`, `drop`, `swap`, `with`, `to`, `as`, `at`, `fmt`, `hex`, `rgb`, `exr`, `png`, `wav`, `utf8`, `json`, `sdf`, `bvh`, `lerp`, `norm`, `zero`, `test`, `parse`).
-7. **Folder shape & breadth:** every `src/**` and `tools/**` folder has `≤ 25` non-test `.blood` files (warn `> 20`, fail `> 25`), zero `foo/foo.blood`, zero `util/`/`misc/`/`helpers/`/`common/` folders, and max folder depth `≤ 3` under `src/` (e.g. `src/sim/fluid/`).
-8. **Arity cap (ratchet):** no new `pub fn` (excluding `extern service`) with `≥ 6` parameters; use a defaulted `Options`/`Spec` struct.
-9. **Sentinel ban:** no `0xFFFF_FFFF` / `4294967295` in `pub` struct defaults or `pub const` (excluding bitmask `& 0xFFFF_FFFF` and `native/` ABI headers).
+Run `./scripts/bloodshot lint --check` to check names in `src/` and `tools/`.
+The checker enforces naming, visibility, folder depth and parameter limits.

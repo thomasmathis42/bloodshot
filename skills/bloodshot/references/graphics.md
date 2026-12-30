@@ -1,6 +1,6 @@
 # Set type and move the frame
 
-Design the resting picture. Draw a spine through the important left edges, a baseline through comparable figures and a box for the longest label. In `CanvasSpec.hd1080p60()` the corners are 960×540 **points** apart. A one-point rule is two output pixels.
+Align edges and baselines. Leave room for the longest label. At `CanvasSpec.hd1080p60()`, one point spans two pixels.
 
 ## A squeezed, outlined headline
 

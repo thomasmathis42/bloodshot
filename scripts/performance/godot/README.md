@@ -1,14 +1,7 @@
 # Godot 4 runtime fidelity
 
-`./scripts/bloodshot performance godot-check` (`src/host/character/performance_godot.blood`) loads an exported performance GLB in headless Godot 4 with
-`GLTFDocument`, plays it through `AnimationPlayer` on its own `1/fps` clock,
-and compares the world skeleton with `capture.motion` and `fit.json`.
-
-## Godot
-
-Use the official macOS build from https://github.com/godotengine/godot/releases.
-Unpack it under `target/fidelity/godot/toolchain`, or point to it with
-`GODOT_BIN`, `--godot`, or `godot` on `PATH`. Nothing is installed globally.
+Set `GODOT_BIN` or put Godot 4 on `PATH`. The check compares the imported
+animation with `capture.motion` and `fit.json` at the source frame rate.
 
 ## Run
 
@@ -35,15 +28,9 @@ exit status is 0 only when every case passes.
 | `travel` | Root stays at floor height, does not rotate, and follows the motion path |
 | `support` | fit intervals match motion flags; flat plants and toe-pad holds do not drift; check joint heights against the planted datum where available |
 
-Godot's `generate_scene` defaults to `bake_fps=30`; the sampler passes the
-source fps, or a 25 fps take loads at 30 fps and planted feet move by
-millimetres. Clips are right-handed Y-up (+X actor left, +Z forward), so a
-mirrored or converted import fails `world`.
-
-The floor check uses joint origins, not shoe vertices. Run `performance verify` as well to test the actual sole and toe skin at keys and half frames.
-
-Rest offsets come from `fit.target.offsets_m` when present, else
-`fit.observed.offsets_m` (already metres, boot at bind scale 1). Target wins.
+Keep the source rate and right-handed Y-up coordinates.
+The floor check uses joint origins. Use `performance verify` for shoe geometry.
+Target rest offsets take precedence over observed offsets.
 
 ## Tests
 
