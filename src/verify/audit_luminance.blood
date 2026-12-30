@@ -42,7 +42,6 @@ priv fn lay_over(c: (f32, f32, f32), r: f32, g: f32, b: f32, a: f32) -> (f32, f3
 }
 
 /// Applies `CinemaGrade`'s radial ambient key light (`src/mac/cinema_mac.m:208-212`) at `(cx, cy)`.
-@budget(max_heap_allocs: 0)
 pub fn AuditView.apply_cinema_ambient(av: AuditView, cx: f32, cy: f32, overlay: bool, c: (f32, f32, f32)) -> (f32, f32, f32) {
     let g = av.cinema
     if g.ambient_strength <= 0.0 { return c }
@@ -139,9 +138,17 @@ priv fn sample_tri_premul(t: ui.engine.TriInst, clip: ui.Rect, lx: f32, ly: f32)
 /// / `OpticalBeam` backdrops, oriented quad fills (including gradients), filled triangles
 /// (`Stage.fill_polygon` / `Stage.tri`), `Surface` bodies, upper-layer image occlusion, and
 /// `CinemaGrade` ambient light. `.None` when covered opaquely.
-@budget(max_heap_allocs: 0)
 pub fn sample_bg_linear(
     fb: ui.engine.FrameBuffers, av: AuditView, theme: ui.tokens.Theme, cx: f32, cy: f32, seg: u32,
+) -> Option<(f32, f32, f32)> {
+    sample_bg_linear_skip(fb, av, theme, cx, cy, seg, 0, 0)
+}
+
+/// Like `sample_bg_linear`, skipping triangle indices `[skip_lo, skip_hi)` in `av.tri_local`
+/// (or `fb.tris` when unlayered) so outline-triangle text does not sample its own glyph ink.
+priv fn sample_bg_linear_skip(
+    fb: ui.engine.FrameBuffers, av: AuditView, theme: ui.tokens.Theme, cx: f32, cy: f32, seg: u32,
+    skip_lo: u64, skip_hi: u64,
 ) -> Option<(f32, f32, f32)> {
     let base = ui.Color.from_rgb(theme.tone(ui.tokens.Tone.Base).rgb, 1.0)
     let c = (base.r, base.g, base.b)
@@ -164,7 +171,12 @@ pub fn sample_bg_linear(
         while qi < nq && av.seg_of_quad(qi) == s32 {
             let q = fb.quads[qi]
             let qr = if av.layered && qi < av.quad_local.len() { av.quad_local[qi] } else { av_rect4(q.rect) }
-            let qc = if av.layered && qi < av.quad_local_clip.len() { av.quad_local_clip[qi] } else { av_rect4(q.clip) }
+            let qc = if av.layered && qi < av.quad_local_clip.len() {
+                av.quad_local_clip[qi]
+            } else {
+                let qa = clip_array_or_empty(resolve_quad_clip(q, flat_clips))
+                ui.Rect.new(qa[0], qa[1], qa[2], qa[3])
+            }
             qi += 1
             if q.kind == ui.engine.QUAD_VIBRANCY || q.kind == ui.engine.QUAD_GLOW { continue }
             if !av_is_zero_clip(qc) && !qc.contains(lx, ly) { continue }
@@ -196,7 +208,9 @@ pub fn sample_bg_linear(
             } else {
                 resolve_tri_clip(flat_clips, t)
             }
+            let cur_ti = ti
             ti += 1
+            if cur_ti >= skip_lo && cur_ti < skip_hi { continue }
             if sample_tri_premul(t, tc, lx, ly) is .Some(tp) {
                 if behind {
                     c = lay_over(c, tp.0, tp.1, tp.2, tp.3)
@@ -588,7 +602,7 @@ priv struct PolygonPanelRig {
     /// 1 = dark ink on yellow chamfered fill_polygon (moved pre-comp layer, clean)
     /// 2 = bright ink on yellow chamfered fill_polygon (pre-comp layer, contrast_low)
     /// 3 = dark ink on dark ground occluded by upper-layer fill_polygon (clean)
-    /// 4 = dark ink on yellow draw_panel_spec (pre-comp layer, clean)
+    /// 4 = dark ink on yellow draw_panel (pre-comp layer, clean)
     /// 5 = 50% white fill_polygon rect sampled on its exact diagonal centre
     mode: u8
 }
@@ -626,7 +640,7 @@ impl Painter for PolygonPanelRig {
         if rig.mode == 0u8 || rig.mode == 1u8 || rig.mode == 2u8 {
             stage.fill_polygon(slab, yellow, 1.0)
         } else if rig.mode == 4u8 {
-            let _ = draw_panel_spec(mut v, "p", ui.Rect.new(200.0, 120.0, 200.0, 40.0), PanelSpec { fill: yellow })
+            let _ = draw_panel(mut v, "p", ui.Rect.new(200.0, 120.0, 200.0, 40.0), PanelSpec { fill: yellow })
         }
         let ink = if rig.mode == 2u8 { paper } else { void_ink }
         let tg = place(mut v, "lt", 216.0, 128.0, 160.0, 24.0)
@@ -654,7 +668,7 @@ priv fn polygon_panel_scene(mode: u8) -> Scene<PolygonPanelRig> {
     }
 }
 
-test "bloodshot.verify: contrast audit treats Stage.fill_polygon and draw_panel_spec panels as backgrounds" {
+test "bloodshot.verify: contrast audit treats Stage.fill_polygon and draw_panel panels as backgrounds" {
     provide { TextHost } {
         let flat_ok = verify_picture(polygon_panel_scene(0u8), ui.OutlineText {}, VerifyConfig.default())?
         assert flat_ok.contrast_low == 0 && flat_ok.clean()

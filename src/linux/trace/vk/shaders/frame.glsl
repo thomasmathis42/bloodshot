@@ -1,0 +1,123 @@
+// Mirrors packet_layout.h. Only the tile changes between submissions.
+layout(constant_id=0) const bool hasMaps=false;
+layout(constant_id=1) const bool hasGloss=false;
+layout(constant_id=2) const bool hasGlass=false;
+layout(constant_id=3) const bool hasCoat=false;
+layout(constant_id=4) const bool hasSun=false;
+layout(constant_id=5) const bool hasAlpha=false;
+layout(constant_id=6) const bool hasFog=false;
+layout(constant_id=7) const bool clearShadows=false;
+layout(constant_id=8) const bool hasPaint=false;
+
+struct Object {
+    vec4 x,y,z,offset,base,emit,medium,finish,optic,detail,maps,pbr,coat,film;
+    vec4 closeX,closeY,closeZ,closeOffset,cone,lamp,media,scatter;
+    vec4 fuzz,surface,aux_maps,spec_tint,nx,ny,nz;
+    uint mesh,mask,span,light;
+};
+struct Vertex { vec4 a,b; };
+struct Pixel {
+    vec4 total,normalZ,tintRough;
+    uint id,samples;
+    float second,third;
+    vec4 worst,next;
+};
+layout(std430,binding=0) readonly buffer Camera {
+    vec4 eye,aim,sky,quality,limits,tuning,dome,air,dust,env,reuse;
+    vec4 closeEye,closeAim,shutter,lattice,probes,history,bank,box,extent;
+    uvec2 size;
+    uint top,lights,origin,rows,first,end,skyOffset;
+    uvec2 skySize;
+    uint mode;
+    float envP;
+    uint backdrop,diBase,diOrigin,diRows,diFields,cells,iteration,panes;
+    uint stellar,draws,orbit,count,coal,clusters;
+    vec4 domain;
+    float mapPitch;
+    uint pilots,mists;
+    float contactRange,contactLoss,fogSunInscatter,fogAnisotropy,fogPad;
+    vec4 fog0,fog1;
+} cam;
+layout(std430,binding=1) readonly buffer Instances { Object objects[]; };
+layout(std430,binding=2) readonly buffer Indices { uint indices[]; };
+layout(std430,binding=3) readonly buffer Vertices { Vertex vertices[]; };
+layout(std430,binding=4) readonly buffer Metadata { vec4 metadata[]; };
+layout(std430,binding=5) readonly buffer Tables { uint net[65536]; vec2 energy[]; } tables;
+layout(std430,binding=6) buffer OutputPixels { Pixel pixels[]; };
+layout(std430,binding=7) readonly buffer Backdrop { vec4 aux[]; };
+layout(binding=8) uniform accelerationStructureEXT scene;
+layout(binding=9) uniform sampler2D atlas;
+layout(push_constant) uniform Tile { uint origin,rows,first,end; } tile;
+
+const uint none=0xffffffffu;
+const float pi=3.141592653589793,tau=2.*pi,far=1.e30;
+struct Ray { vec3 o,d; };
+struct Hit { float t; vec2 uv; uint id,tri; };
+struct Net { uint seed,index; };
+struct Surface {
+    mat3 axes,coatAxes;
+    vec3 point,geometric,base,emission;
+    float rough,coatRough,metal,ao,footprint;
+    bool front;
+};
+float peak(vec3 v) { return max(v.x,max(v.y,v.z)); }
+float sq(float x) { return x*x; }
+float luma(vec3 v) { return dot(v,vec3(.2126,.7152,.0722)); }
+float saturate(float x) { return clamp(x,0.,1.); }
+vec3 saturate(vec3 x) { return clamp(x,0.,1.); }
+vec3 unit(vec3 x) { return x*inversesqrt(max(1.e-32,dot(x,x))); }
+mat3 basis(vec3 z) {
+    vec3 x=unit(abs(z.y)<.99 ? vec3(z.z,0,-z.x) : vec3(0,z.z,-z.y));
+    return mat3(x,cross(z,x),z);
+}
+vec3 offset(vec3 p,vec3 n) {
+    ivec3 delta=ivec3(256.*n);
+    vec3 bumped=intBitsToFloat(floatBitsToInt(p)+mix(delta,-delta,lessThan(p,vec3(0))));
+    return mix(bumped,p+n/65536.,lessThan(abs(p),vec3(.03125)));
+}
+float dielectric(float ci,float eta,float ct) {
+    if (ct<=0.) return 1.;
+    return .5*(sq((eta*ci-ct)/(eta*ci+ct))+sq((eta*ct-ci)/(eta*ct+ci)));
+}
+uint hash32(uint x) {
+    x=(x^(x>>16))*0x7feb352du;
+    x=(x^(x>>15))*0x846ca68bu;
+    return x^(x>>16);
+}
+float number(uint x) { return (float(x>>9)+.5)/8388608.; }
+float draw(Net n,uint axis) {
+    uint k=n.seed+axis;
+    if ((cam.mode&4u)!=0u || axis>=96u) return number(hash32(k+0x9e3779b9u*n.index));
+    k=hash32(k);
+    uint x=(tables.net[64u*n.index+axis/2u]>>(16u*(axis&1u)))&65535u;
+    x^=x*0x3d20adeau;
+    x=(x+k)*((k>>16)|1u);
+    x^=x*0x05526c56u;
+    x^=x*0x53a22864u;
+    return number(bitfieldReverse(x));
+}
+vec2 disk(float a,float b) { return vec2(cos(tau*a),sin(tau*a))*sqrt(b); }
+mat3 cameraAxes() {
+    vec3 f=unit(cam.aim.xyz-cam.eye.xyz);
+    vec3 r=vec3(-f.z,0,f.x);
+    r=dot(r,r)>1.e-12 ? unit(r) : vec3(1,0,0);
+    float roll=radians(cam.bank.x);
+    r=cos(roll)*r-sin(roll)*cross(r,f);
+    return mat3(r,cross(r,f),f);
+}
+vec3 pinhole(mat3 axes,vec2 p) {
+    vec2 uv=(p*2.-vec2(cam.size))*vec2(1,-1)*cam.eye.w/float(cam.size.y);
+    return axes*vec3(uv,1);
+}
+Ray primary(mat3 axes,vec2 p,Net n) {
+    vec3 d=pinhole(axes,p+vec2(draw(n,0u),draw(n,1u)));
+    if (cam.sky.w<=0.) return Ray(cam.eye.xyz,unit(d));
+    float a=draw(n,2u),b=draw(n,3u),blades=cam.bank.z;
+    vec2 q=disk(a,b);
+    if (blades>=3.) {
+        float k=a*blades,r=floor(k)/blades+cam.bank.w/360.;
+        q=mix(disk(r,1.),disk(r+1./blades,1.),fract(k))*sqrt(b);
+    }
+    vec3 delta=(axes[0]*q.x+axes[1]*q.y)*cam.sky.w;
+    return Ray(cam.eye.xyz+delta,unit(d*cam.aim.w-delta));
+}

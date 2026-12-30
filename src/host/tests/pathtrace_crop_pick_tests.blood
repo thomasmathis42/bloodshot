@@ -133,7 +133,7 @@ test "bloodshot.pick: aim_highlight and CLI argument parsing" {
 }
 
 test "bloodshot.crop: MetalRT region scissor is bit-identical across surface/full/atrous and resets cleanly" {
-    if std.os.target_os() != 1u8 { return }
+    if std.os.target_os() != 1u8 { provide { std.sys.SystemEnv, std.sys.SystemProcess } { if ensure_cpu_trace_child("crop region")? { return } } }
     provide { Host } {
         defer Host.pathtrace_region(0u32, 0u32, 0u32, 0u32)
         let w = 128u32; let h = 96u32
@@ -180,8 +180,44 @@ test "bloodshot.crop: MetalRT region scissor is bit-identical across surface/ful
     }
 }
 
+test "bloodshot.crop: CPU region scissor clamps overflowing rects, handles odd passes, and resets on zero or OOB" {
+    if std.os.target_os() == 1u8 { return }
+    provide { std.sys.SystemEnv, std.sys.SystemProcess } { if ensure_cpu_trace_child("crop region edges")? { return } }
+    provide { Host } {
+        defer Host.pathtrace_region(0u32, 0u32, 0u32, 0u32)
+        let w = 64u32
+        let h = 48u32
+        let (g, s) = cp_box_scene(4u32, 0u32)
+        let full = trace_size(g, s, w, h)?
+
+        // Overflowing width/height clamps to the frame edge; origin (0, 0) stays zero.
+        Host.pathtrace_region(48u32, 32u32, 999u32, 999u32)
+        let clamped = trace_size(g, s, w, h)?
+        cp_assert_roi_exact(full.view_of(), clamped.view_of(), w, CpRoi { x: 48, y: 32, w: 16, h: 16 })
+        assert clamped[0] == 0.0 && clamped[1] == 0.0 && clamped[2] == 0.0
+
+        // Out-of-bounds origin falls back to full frame (matching MetalRT).
+        Host.pathtrace_region(w, 0u32, 8u32, 8u32)
+        let oob = trace_size(g, s, w, h)?
+        cp_assert_roi_exact(full.view_of(), oob.view_of(), w, CpRoi { x: 0, y: 0, w, h })
+
+        // Zero height clears the scissor back to full frame.
+        Host.pathtrace_region(16u32, 12u32, 16u32, 0u32)
+        let cleared = trace_size(g, s, w, h)?
+        cp_assert_roi_exact(full.view_of(), cleared.view_of(), w, CpRoi { x: 0, y: 0, w, h })
+
+        // Odd atrous pass count (1 pass: ping-pong ends in tmp buffer) stays bit-exact inside and zero outside.
+        let (g1, s1) = cp_box_scene(4u32, 1u32)
+        let full1 = trace_size(g1, s1, w, h)?
+        Host.pathtrace_region(20u32, 14u32, 20u32, 16u32)
+        let sub1 = trace_size(g1, s1, w, h)?
+        cp_assert_roi_exact(full1.view_of(), sub1.view_of(), w, CpRoi { x: 20, y: 14, w: 20, h: 16 })
+        assert sub1[0] == 0.0 && sub1[1] == 0.0 && sub1[2] == 0.0
+    }
+}
+
 test "bloodshot.crop: render_crop PNG matches full-frame still for 1x/2x scale and upscale and resets region" {
-    if std.os.target_os() != 1u8 { return }
+    if std.os.target_os() != 1u8 { provide { std.sys.SystemEnv, std.sys.SystemProcess } { if ensure_cpu_trace_child("crop render_crop")? { return } } }
     provide { std.sys.SystemFs, ui.WindowHost, Host } {
         let (pid, nonce) = std.sys.Fs.temp_seed("bm-crop-3d")
         let root = "target/bm-crop-3d-${pid}-${nonce}"
@@ -195,7 +231,7 @@ test "bloodshot.crop: render_crop PNG matches full-frame still for 1x/2x scale a
             let p_crop1 = "$root/crop1.png"
             let p_crop2 = "$root/crop2.png"
             let p_after = "$root/after.png"
-            let roi = CropSpec { x: 40, y: 28, w: 32, h: 24, t_ns: 0 }
+            let roi = CropSpec { x: 40, y: 28, width: 32, height: 24, t_ns: 0 }
 
             render_still(sc, sc.spec, 0u64, p_full.clone())?
             render_crop(sc, sc.spec, roi, 1, p_crop1.clone(), blur)?
@@ -230,7 +266,6 @@ test "bloodshot.crop: render_crop PNG matches full-frame still for 1x/2x scale a
 }
 
 test "bloodshot.pick: ranks specular highlight lamp #1, detects occlusion, coat, and exact reflection" {
-    if std.os.target_os() != 1u8 { return }
     provide { Host } {
         let g = Geometry3D {}
         let panel = g.add(Mesh3D.panel())
@@ -329,5 +364,127 @@ test "bloodshot.pick: ranks specular highlight lamp #1, detects occlusion, coat,
         // Miss pixel in the top corner above the floor.
         let mrep = pick_scene3d_gpu(g, sc, 129u32, 129u32, 2u32, 2u32, dists)?
         assert !mrep.hit
+
+        // FFI rejects out-of-bounds coordinates and undersized output buffers cleanly.
+        let short_buf = std.buf.filled<f32>(8, 0.0)
+        let short_out = std.buf.slice_mut<f32>(mut short_buf, 0, 8)
+        let empty_tail: [f32] = []
+        assert Host.pathtrace_pick(g.vertices, g.indices, g.spans, g.maps, sc.params,
+            0u32, empty_tail, sc.mat_exts.data, sc.mat_exts.ext_of_draw,
+            16u32, 16u32, 0u32, 0u32, mut short_out) == 0
+        let full_buf = std.buf.filled<f32>(PICK_TOTAL_FLOATS, 0.0)
+        let full_out = std.buf.slice_mut<f32>(mut full_buf, 0, PICK_TOTAL_FLOATS)
+        assert Host.pathtrace_pick(g.vertices, g.indices, g.spans, g.maps, sc.params,
+            0u32, empty_tail, sc.mat_exts.data, sc.mat_exts.ext_of_draw,
+            16u32, 16u32, 16u32, 0u32, mut full_out) == 0
+    }
+}
+
+test "bloodshot.pick: skips camera-hidden and alpha-cutout geometry and stays deterministic" {
+    provide { Host } {
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        // 2x1 RGBA8 alpha mask: left opaque (255), right transparent (0).
+        let rgba: [u8; 8] = [255u8, 255u8, 255u8, 255u8, 0u8, 0u8, 0u8, 0u8]
+        let raw = g.image(2u32, 1u32, rgba)?
+        let cut = Map3D { index: raw.index, wrap_u: .Clamp, wrap_v: .Clamp }
+
+        let s = Scene3D {}
+        s.begin(
+            Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 45.0 },
+            Trace3D { sample_key: .Some(3u64), spp: 1u32, bounces: 1u32 },
+        )
+        // Draw 0: camera-hidden front card (must be skipped by primary pick ray).
+        s.instance(panel, Transform3D.at(v3(0.0, 0.0, 1.0)).scaled(4.0, 4.0, 1.0),
+            Material3D { albedo: v3(1.0, 0.0, 0.0), camera_visible: false })
+        // Draw 1: alpha-cutout middle card (left opaque, right transparent).
+        s.instance(panel, Transform3D.at(v3(0.0, 0.0, 0.0)).scaled(4.0, 4.0, 1.0),
+            Material3D { albedo: v3(0.0, 1.0, 0.0), alpha_map: cut })
+        // Draw 2: opaque back card.
+        s.instance(panel, Transform3D.at(v3(0.0, 0.0, -1.0)).scaled(6.0, 6.0, 1.0),
+            Material3D { albedo: v3(0.0, 0.0, 1.0) })
+
+        let dists: [f32] = [1.0]
+        let left = pick_scene3d_gpu(g, s, 64u32, 32u32, 16u32, 16u32, dists)?
+        let left2 = pick_scene3d_gpu(g, s, 64u32, 32u32, 16u32, 16u32, dists)?
+        assert left.hit && left.instance_id is .Some(1u32)
+        assert left2.hit && left2.instance_id is .Some(1u32)
+        assert std.json.encode(left) == std.json.encode(left2)
+
+        let right = pick_scene3d_gpu(g, s, 64u32, 32u32, 48u32, 16u32, dists)?
+        assert right.hit && right.instance_id is .Some(2u32)
+    }
+}
+
+priv fn pick_point_penumbra(radius: f32, blocker_x: Option<f32>) -> PickReport
+    needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    s.begin(
+        Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), focus_distance: 4.0, fov_y_deg: 45.0 },
+        Trace3D { sample_key: .Some(7u64), spp: 4u32, bounces: 1u32, environment: v3(0.0, 0.0, 0.0) },
+    )
+    s.instance(panel, Transform3D.at(v3(0.0, 0.0, 0.0)).scaled(4.0, 4.0, 1.0),
+        Material3D { albedo: v3(0.8, 0.8, 0.8), roughness: 0.4, base_ior: 1.5 })
+    if blocker_x is .Some(bx) {
+        s.instance(panel, Transform3D.at(v3(bx, 0.0, 1.0)).scaled(2.0, 2.0, 1.0),
+            Material3D { albedo: v3(0.0, 0.0, 0.0), roughness: 1.0, camera_visible: false })
+    }
+    s.point_light(panel, PointLight3D {
+        position: v3(0.0, 0.0, 2.0), intensity: v3(4.0, 4.0, 4.0), softening2: 0.01, radius
+    })
+    let dists: [f32] = [1.0]
+    pick_scene3d_gpu(g, s, 17u32, 17u32, 8u32, 8u32, dists)?
+}
+
+test "bloodshot.pick: finite-radius PointLight3D reports partial penumbra and stays deterministic" {
+    // Metal's pathtrace_pick.metal.inc still traces one center ray for PointLight3D.
+    if std.os.target_os() == 1u8 { return }
+    provide { Host, std.sys.SystemStdio } {
+        let lit_rep = pick_point_penumbra(0.6, .None)?
+        let umbra_rep = pick_point_penumbra(0.6, .Some(0.0))?
+        // Half-occluder at z = 1 (half-width 1.0) shifted slightly past/short of x = 0 so
+        // the center ray is blocked in one case and unblocked in the other.
+        let half_blk_rep = pick_point_penumbra(0.6, .Some(0.99))?
+        let half_blk_rep2 = pick_point_penumbra(0.6, .Some(0.99))?
+        let half_open_rep = pick_point_penumbra(0.6, .Some(1.01))?
+
+        assert lit_rep.hit && lit_rep.lights.len() == 1
+        let lit = lit_rep.lights[0]
+        let umbra = umbra_rep.lights[0]
+        let hb = half_blk_rep.lights[0]
+        let ho = half_open_rep.lights[0]
+        std.sys.Stdio.eprintln(
+            "point pick penumbra: lit=${lit.visibility} umbra=${umbra.visibility} half_blk=${hb.visibility} (occ=${hb.occluded} part=${hb.partially_occluded} luma=${hb.luma}/${lit.luma}) half_open=${ho.visibility} (occ=${ho.occluded} part=${ho.partially_occluded} luma=${ho.luma}/${lit.luma})",
+        )
+
+        assert !lit.occluded && !lit.partially_occluded
+        assert std.f32.abs(lit.visibility - 1.0) < 1.0e-5
+        assert lit.luma > 0.0 && lit.diffuse_rgb[0] > 0.0 && lit.specular_rgb[0] > 0.0
+        assert std.f32.abs(lit.luma - lit.unoccluded_luma) < 1.0e-4
+
+        assert umbra.occluded && !umbra.partially_occluded
+        assert umbra.visibility == 0.0 && umbra.luma == 0.0
+        assert umbra.diffuse_rgb[0] == 0.0 && umbra.specular_rgb[0] == 0.0
+        assert umbra.unoccluded_luma > 0.0
+
+        for half in [hb.clone(), ho.clone()] {
+            assert !half.occluded && half.partially_occluded
+            assert half.visibility > 0.25 && half.visibility < 0.75
+            assert half.luma > lit.luma * 0.2 && half.luma < lit.luma * 0.8
+            assert half.diffuse_rgb[0] > lit.diffuse_rgb[0] * 0.2 && half.diffuse_rgb[0] < lit.diffuse_rgb[0] * 0.8
+            assert half.specular_rgb[0] > lit.specular_rgb[0] * 0.2 && half.specular_rgb[0] < lit.specular_rgb[0] * 0.8
+            assert std.f32.abs(half.unoccluded_luma - lit.unoccluded_luma) < 1.0e-4
+        }
+        assert std.json.encode(half_blk_rep) == std.json.encode(half_blk_rep2)
+
+        // Zero-radius PointLight3D remains a single exact center ray.
+        let sharp_blk_rep = pick_point_penumbra(0.0, .Some(0.99))?
+        let sharp_open_rep = pick_point_penumbra(0.0, .Some(1.01))?
+        let sharp_blk = sharp_blk_rep.lights[0]
+        let sharp_open = sharp_open_rep.lights[0]
+        assert sharp_blk.occluded && !sharp_blk.partially_occluded && sharp_blk.visibility == 0.0
+        assert !sharp_open.occluded && !sharp_open.partially_occluded && sharp_open.visibility == 1.0
     }
 }

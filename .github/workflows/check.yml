@@ -149,7 +149,7 @@ jobs:
             clang clang-20 zlib1g-dev rsync unzip curl xz-utils \
             libfribidi-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev \
             libpng-dev libcairo2-dev libexif-dev libglu1-mesa-dev libicu-dev \
-            libmagickwand-6.q16-dev pkg-config
+            pkg-config
 
       - name: Cache pinned Blood 0.0.23 toolchain
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -216,7 +216,7 @@ jobs:
             export BLOOD_DB="$RUNNER_TEMP/farm-store"
             "$BLOOD_BIN" load .
             "$BLOOD_BIN" check . --frozen
-            "$BLOOD_BIN" test farm_unit_tests.blood farm_e2e_tests.blood --frozen
+            "$BLOOD_BIN" test farm_unit_tests.blood farm_cas_tests.blood farm_e2e_tests.blood farm_resume_tests.blood --frozen
           )
 
       - name: Download wgpu-native headers and FFmpeg 8.1
@@ -224,6 +224,10 @@ jobs:
           set -euo pipefail
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/wgpu.zip" \
             https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-linux-x86_64-release.zip
+          if ! printf '%s  %s\n' 95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a "$RUNNER_TEMP/wgpu.zip" | sha256sum -c -; then
+            rm -f "$RUNNER_TEMP/wgpu.zip"
+            exit 1
+          fi
           unzip -q "$RUNNER_TEMP/wgpu.zip" 'include/webgpu/*' 'lib/*' -d "$RUNNER_TEMP/wgpu"
           test -f "$RUNNER_TEMP/wgpu/include/webgpu/webgpu.h"
           test -f "$RUNNER_TEMP/wgpu/include/webgpu/wgpu.h"
@@ -285,9 +289,9 @@ jobs:
           clang-20 --version | head -n 1
           wgpu_inc="$RUNNER_TEMP/wgpu/include"
           ff_inc="$RUNNER_TEMP/ffmpeg/include"
-          read -r -a wand_flags <<<"$(pkg-config --cflags MagickWand)"
+          read -r -a ft_flags <<<"$(pkg-config --cflags freetype2)"
           clang-20 -std=c17 -Wall -Wextra -Werror -fsyntax-only -isystem "$ff_inc" \
-            "${wand_flags[@]}" tools/frames/movie.c tools/frames/image.c
+            "${ft_flags[@]}" tools/frames/movie.c tools/frames/image.c
           clang-20 -std=c23 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -fsyntax-only \
             tools/transport/native.c
           files=()
@@ -388,6 +392,8 @@ jobs:
           persist-credentials: false
 
       - name: Add Windows Defender exclusions for workspace and temp
+        timeout-minutes: 2
+        continue-on-error: true
         shell: pwsh
         run: |
           foreach ($p in @($env:GITHUB_WORKSPACE, $env:RUNNER_TEMP)) {
@@ -590,14 +596,26 @@ jobs:
         run: |
           set -euo pipefail
           export BLOOD_TEST_TIMEOUT_MS=120000
+          export BLOODSHOT_TRACE=cpu
           bash scripts/bloodshot test --engine native \
+            src/cli/bloodshot_install.blood \
             src/project/doc/json_tests.blood \
             src/project/doc/project_tests.blood \
             src/project/doc/cli_verbs_tests.blood \
             src/project/doc/packaging_dispatch_tests.blood \
             src/host/tests/encode_tests.blood \
             src/host/tests/viewer_child_tests.blood \
-            src/host/measure/qa_cli_extra.blood \
+            src/host/tests/pathtrace_linux_mat_ext_tests.blood \
+            src/host/tests/pathtrace_linux_mat_ext_masks_tests.blood \
+            src/host/tests/pathtrace_linux_cloth_shader_tests.blood \
+            src/host/tests/pathtrace_linux_cloth_sheer_tests.blood \
+            src/host/tests/pathtrace_linux_spheres_tests.blood \
+            src/host/tests/pathtrace_linux_medium_tests.blood \
+            src/host/tests/pathtrace_linux_light_tree_tests.blood \
+            src/host/tests/pathtrace_linux_photon_tests.blood \
+            src/host/tests/pathtrace_linux_aov_tests.blood \
+            src/host/tests/pathtrace_linux_aov_media_tests.blood \
+            src/host/qa/qa_cli_extra.blood \
             src/stage/text/font_collection_tests.blood
 
       - name: Build and verify copper_relay

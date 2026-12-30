@@ -1,0 +1,300 @@
+#include "internal.h"
+#include <stdio.h>
+#include <stdatomic.h>
+#ifdef _WIN32
+#include "../../../win/compat.h"
+#else
+#include <pthread.h>
+#endif
+
+static bool mat_ext_active(const BsMatExt *ext,bool visible) {
+  return ext && (ext->present_bits || ext->matte_group || ext->weather_flags ||
+                 (visible && ext->medium_id) ||
+                 ext->triplanar_scale!=0.f || ext->dielectric_priority ||
+                 ext->weave_warp || ext->weft_finish || ext->weft_anisotropy!=0.f ||
+                 ext->specular_aa!=0.f || ext->sheer || ext->fiber_tt || ext->fiber_tint);
+}
+
+// Reject before looking up a device or touching the exposure. Every extra
+// shader path must opt in here, including new negative draw tags.
+static const char *vk_supports(const Exposure *e,unsigned *bits) {
+  const World *w=e->world;
+  const float *c=w->c;
+  if (e->width>65535*8) return "Vulkan dispatch width exceeded";
+  if (e->budget || c[BS_CAM_HISTORY_COUNT]) return "Vulkan does not support temporal history";
+  if (w->spheres) return "Vulkan does not support SphereCloud3D";
+  if (w->mediums) return "Vulkan does not support Medium3D";
+  if (w->holdout) return "Vulkan does not support holdout";
+  if (w->reveal) return "Vulkan does not support PassReveal3D";
+  if (w->fog3.x>0.f || w->fog3.y>0.f || w->fog3.z>0.f ||
+      w->air0.y>0.f || w->air0.z>0.f || w->air1.x>0.f || w->air1.y>0.f)
+    return "Vulkan does not support extended Fog or Air3D fields";
+  if (w->dome && c[BS_CAM_HDRI_SOURCE]>0.f &&
+      c[BS_CAM_HDRI_SOURCE]!=floorf(c[BS_CAM_HDRI_SOURCE]))
+    return "Vulkan does not support Environment3D.linear_filter";
+  if (e->groups) return "Vulkan does not support light-group AOVs";
+  if (e->matte) return "Vulkan does not support matte AOV";
+  if (w->bank->grooms) return "Vulkan does not support grooms";
+  if (w->bank->deform || c[BS_CAM_CLOSE_TAN_HALF_FOV]) return "Vulkan does not support motion blur";
+  if (c[BS_CAM_DI_CANDIDATES]) return "Vulkan does not support reservoir reuse";
+  if (c[BS_CAM_PROBE_ITERS]) return "Vulkan does not support probe grids";
+  if (c[BS_CAM_AIR_SIGMA_A] || c[BS_CAM_AIR_SIGMA_S]) return "Vulkan does not support participating air";
+  if (c[BS_CAM_PHOTONS]) return "Vulkan does not support photon caustics";
+  if (w->fire) return "Vulkan does not support plumes";
+  if (w->mists) return "Vulkan does not support mist";
+  if (w->stellar) return "Vulkan does not support stars";
+  if (w->dispersion) return "Vulkan does not support dispersion";
+  unsigned key=0;
+  if (w->fog0.x) key|=FogOn;
+  if (w->glass) key|=GlassOn;
+  if (w->panes || (w->glass && c[BS_CAM_DENOISE_PASSES] && c[BS_CAM_FIREFLY_LIMIT] && c[BS_CAM_BOUNCES]>=4))
+    key|=ClearShadow;
+  for (unsigned j=0;j<w->count;j++) {
+    const Object *o=w->objects+j;
+    const Material *m=&o->m;
+    if (mat_ext_active(o->ext,o->mask!=0u)) return "Vulkan does not support MatExt";
+    if (o->moves || o->canopy) return "Vulkan does not support moving instances";
+    switch ((int)m->finish.w) {
+      case BS_DRAW_FOG: case BS_DRAW_CONTACT_SHADOWS: continue;
+      case BS_DRAW_DIRECTIONAL: key|=SunOn; continue;
+      case BS_DRAW_SOFTBOX: case BS_DRAW_STUDIO_LIGHT: case BS_DRAW_SILK: case BS_DRAW_DIFFUSER: continue;
+      case BS_DRAW_SPOT: case BS_DRAW_POINT_LIGHT:
+        if (m->lamp.y) key|=MapsOn;
+        continue;
+      case BS_DRAW_PANE: case BS_DRAW_OPTICAL_SHELL: return "Vulkan does not support pane or shell optics";
+      case BS_DRAW_TERRAIN: case BS_DRAW_REGOLITH: return "Vulkan does not support terrain or regolith";
+      case BS_DRAW_BOUNCE_CARD: case BS_DRAW_INSTANCE: break;
+      default: return "Vulkan does not support this Scene3D draw kind";
+    }
+    if (m->cone.w==6 && !m->finish.w) return "Vulkan does not support fiber shading";
+    if (m->close_z.w || peak(m->media.xyz)>0) return "Vulkan does not support subsurface scattering";
+    if (m->fuzz.w) return "Vulkan does not support fuzz";
+    if (m->finish.y || m->detail.w || m->x.w || m->z.w || m->y.w || (!m->finish.w && m->lamp.x))
+      return "Vulkan does not support procedural surface detail or print";
+    if (m->finish.w && (m->aux_maps.x || m->aux_maps.y)) return "Vulkan requires auxiliary maps on ordinary instances";
+    if (m->aux_maps.z && m->aux_maps.w) return "Vulkan does not support parallax occlusion";
+    bool alpha=pt_alpha_binding(m)!=0.f;
+    if (alpha && m->finish.w) return "Vulkan requires alpha maps on ordinary instances";
+    if (m->medium.w>1 && (peak(m->scatter.xyz)>0 || (!alpha && m->optic.w>0)))
+      return "Vulkan does not support glass volume scattering";
+    if (m->medium.w>1 && m->lamp.y>0) return "Vulkan does not support rough transmission";
+    if (w->bank->meshes[o->mesh].span.count&PaintBit) {
+      if (alpha) return "Vulkan does not support painted alpha cutouts";
+      key|=Painted|GlossOn;
+    }
+    if (alpha) key|=MapsOn|AlphaOn;
+    if (m->maps.x || m->maps.y || m->maps.z || m->pbr.x || m->pbr.y || m->pbr.z ||
+        m->scatter.w || m->aux_maps.x || m->aux_maps.y) key|=MapsOn;
+    if (m->finish.x) key|=CoatOn;
+    if (m->film.w!=1 || m->emit.w || m->finish.x || m->base.w>0 || m->pbr.z) key|=GlossOn;
+  }
+  // The transport comparison mode asks for a single unspecialized path.
+  // Keep shadow behavior and fog tied to the scene, even on this variant.
+  if (e->control&Generic) key|=MapsOn|GlossOn|GlassOn|CoatOn|SunOn|AlphaOn|Painted;
+  *bits=key;
+  return NULL;
+}
+
+// Check descriptor ranges before compiling, uploading or submitting. Large
+// exposures can fall back without evicting the cached device and BLASes.
+static const char *capacity(const Vulkan *v,const Exposure *e) {
+  const World *w=e->world;
+  if (w->count>v->limits.maxInstanceCount || w->count>0x1000000u)
+    return "Vulkan scene exceeds instance limit";
+  size_t limit=v->properties.limits.maxStorageBufferRange;
+  if (v->maxAllocation<limit) limit=v->maxAllocation;
+  if ((size_t)e->width*e->height>limit/sizeof(Pixel)) return "Vulkan frame exceeds storage buffer range";
+  if (w->count>limit/sizeof(DrawPacket) || w->bank->ni>limit/4 || w->bank->packed_nv>limit/4)
+    return "Vulkan scene exceeds storage buffer range";
+  size_t sky=w->dome ? (size_t)w->dome->width*w->dome->height : 0;
+  if (BS_MAP_PLANES*2*w->maps->used+sky+1>limit/sizeof(V4))
+    return "Vulkan lighting table exceeds storage buffer range";
+  return NULL;
+}
+
+static const char *frame(Vulkan *v,const Exposure *e,size_t count) {
+  const World *w=e->world;
+  if (!v->tables.handle) {
+    size_t n;
+    const void *energy=pt_energy(&n);
+    size_t bytes=sizeof pt_sobol+n;
+    BS_CHECK(bs_vk_buffer(v,&v->lookup,bytes,VK_BUFFER_USAGE_TRANSFER_SRC_BIT,true));
+    memcpy(v->lookup.host,pt_sobol,sizeof pt_sobol);
+    memcpy((char *)v->lookup.host+sizeof pt_sobol,energy,n);
+    BS_CHECK(bs_vk_buffer(v,&v->tables,bytes,BS_STORAGE|VK_BUFFER_USAGE_TRANSFER_DST_BIT,false));
+    VkBufferCopy copy={0,0,bytes};
+    v->fn.CmdCopyBuffer(v->cmd,v->lookup.handle,v->tables.handle,1,&copy);
+    bs_vk_barrier(v,BS_TRANSFER,VK_ACCESS_TRANSFER_WRITE_BIT,BS_COMPUTE,VK_ACCESS_SHADER_READ_BIT);
+  }
+  Batch b={.width=e->width,.height=e->height,.mode=e->control,.count=w->c[BS_CAM_SPP],
+    .draws=w->count,.lights=w->light_count,.sky=v->atlas.offset,.env_p=w->env_p,
+    .sw=w->dome ? w->dome->width : 1,.sh=w->dome ? w->dome->height : 1,
+    .backdrop=e->backdrop ? 0 : UINT32_MAX,.map_pitch=w->map_pitch,.pilots=w->pilots,
+    .contact_range=w->contact_range,.contact_loss=w->contact_loss,
+    .fog_sun_inscatter=w->fog_sun_inscatter,.fog_anisotropy=w->fog_anisotropy,
+    .fog0=w->fog0,.fog1=w->fog1};
+  memcpy(b.camera,w->c,sizeof b.camera);
+  size_t bytes=w->count*sizeof(DrawPacket);
+  BS_CHECK(bs_vk_buffer(v,&v->frame,sizeof b+bytes,VK_BUFFER_USAGE_TRANSFER_SRC_BIT,true));
+  BS_CHECK(bs_vk_buffer(v,&v->camera,sizeof b,BS_STORAGE|VK_BUFFER_USAGE_TRANSFER_DST_BIT,false));
+  BS_CHECK(bs_vk_buffer(v,&v->draws,bytes,BS_STORAGE|VK_BUFFER_USAGE_TRANSFER_DST_BIT,false));
+  memcpy(v->frame.host,&b,sizeof b);
+  DrawPacket *objects=(DrawPacket *)((char *)v->frame.host+sizeof b);
+  for (unsigned j=0;j<w->count;j++) {
+    const Object *o=w->objects+j;
+    Span s=w->bank->meshes[o->mesh].span;
+    // Store the local index and vertex bases plus the raw
+    // span flags in mask: traversal already uses the mask from the TLAS.
+    DrawPacket d={.m=o->m,.mesh=s.index,.mask=s.count,.span=s.start,
+                  .light=j<w->light_count ? w->lights[j] : 0};
+    d.nx.xyz=o->dual.x; d.nx.w=o->area;
+    d.ny.xyz=o->dual.y; d.ny.w=o->pmf;
+    d.nz.xyz=o->dual.z; d.nz.w=o->cdf;
+    objects[j]=d;
+  }
+  VkBufferCopy cam={0,0,sizeof b},draws={sizeof b,0,bytes};
+  v->fn.CmdCopyBuffer(v->cmd,v->frame.handle,v->camera.handle,1,&cam);
+  v->fn.CmdCopyBuffer(v->cmd,v->frame.handle,v->draws.handle,1,&draws);
+  bs_vk_barrier(v,BS_TRANSFER,VK_ACCESS_TRANSFER_WRITE_BIT,BS_COMPUTE,VK_ACCESS_SHADER_READ_BIT);
+  BS_CHECK(bs_vk_buffer(v,&v->aux,(e->backdrop ? count : 1)*sizeof(V4),BS_STORAGE,true));
+  if (e->backdrop) memcpy(v->aux.host,e->backdrop,count*sizeof(V4));
+  BS_CHECK(bs_vk_buffer(v,&v->pixels,count*sizeof(Pixel),BS_STORAGE|VK_BUFFER_USAGE_TRANSFER_SRC_BIT,false));
+  BS_CHECK(bs_vk_buffer(v,&v->read,count*sizeof(Pixel),VK_BUFFER_USAGE_TRANSFER_DST_BIT,true));
+  bs_vk_bind(v);
+  return NULL;
+}
+
+static const char *expose(Vulkan *v,Exposure *e,uint64_t owner,unsigned bits) {
+  const float *c=e->world->c;
+  size_t n=(size_t)e->width*e->height;
+  VkPipeline p=NULL;
+  BS_CHECK(bs_vk_pipeline(v,bits,&p));
+  BS_CHECK(bs_vk_begin(v));
+  unsigned built=0;
+  BS_CHECK(bs_vk_geometry(v,e->world,owner,&built));
+  BS_CHECK(bs_vk_atlas(v,e->world,owner));
+  BS_CHECK(frame(v,e,n));
+  BS_CHECK(bs_vk_submit(v));
+
+  // Bound the work per queue submission, not just per dispatch. Fences
+  // throttle only when recycling command buffers. No pixels cross the bus
+  // between sample batches, and the running sums retain Sobol order.
+  unsigned samples=c[BS_CAM_SPP],depth=c[BS_CAM_BOUNCES];
+  unsigned paths=1048576/(depth+1);
+  unsigned batch=paths/e->width;
+  if (!batch) batch=1;
+  if (batch>8) batch=8;
+  if (batch>samples) batch=samples;
+  unsigned rows=paths/(batch*e->width);
+  if (!rows) rows=1;
+  if (rows>65535*8) rows=65535*8;
+  if (rows>8) rows&=~7u;
+  unsigned submitted=0;
+  for (unsigned y=0;y<e->height;y+=rows) {
+    unsigned h=rows<e->height-y ? rows : e->height-y;
+    for (unsigned j=0;j<samples;j+=batch) {
+      Tile t={y,h,j,j+batch<samples ? j+batch : samples};
+      BS_CHECK(bs_vk_begin(v));
+      if (j) bs_vk_barrier(v,BS_COMPUTE,VK_ACCESS_SHADER_WRITE_BIT,BS_COMPUTE,
+                           VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT);
+      v->fn.CmdBindPipeline(v->cmd,VK_PIPELINE_BIND_POINT_COMPUTE,p);
+      v->fn.CmdBindDescriptorSets(v->cmd,VK_PIPELINE_BIND_POINT_COMPUTE,v->layout,0,1,&v->set,0,NULL);
+      v->fn.CmdPushConstants(v->cmd,v->layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof t,&t);
+      v->fn.CmdDispatch(v->cmd,(e->width+7)/8,(h+7)/8,1);
+      if (y+h==e->height && t.end==samples) {
+        bs_vk_barrier(v,BS_COMPUTE,VK_ACCESS_SHADER_WRITE_BIT,BS_TRANSFER,VK_ACCESS_TRANSFER_READ_BIT);
+        VkBufferCopy copy={0,0,n*sizeof(Pixel)};
+        v->fn.CmdCopyBuffer(v->cmd,v->pixels.handle,v->read.handle,1,&copy);
+        bs_vk_barrier(v,BS_TRANSFER,VK_ACCESS_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_HOST_BIT,VK_ACCESS_HOST_READ_BIT);
+      }
+      BS_CHECK(bs_vk_submit(v));
+      submitted++;
+    }
+  }
+  BS_VK(v->fn.WaitForFences(v->device,1,&v->fences[(v->submitted-1)%Ring],1,UINT64_MAX));
+  const Pixel *pixels=v->read.host;
+  for (size_t i=0;i<n;i++) {
+    const Pixel *r=pixels+i;
+    if (!r->samples || r->samples>samples || !finite3(r->total.xyz) || !isfinite(r->total.w))
+      return "Vulkan produced an invalid path sample";
+    e->output[i]=r->total;
+    if (e->guide) e->guide[i]=(Guide){.normal=r->normal_z.xyz,.tint=r->tint_rough.xyz,
+      .z=r->normal_z.w,.rough=r->tint_rough.w,.id=r->id,.second=r->second};
+  }
+  if (getenv("BLOODSHOT_GPU_INFO"))
+    fprintf(stderr,"trace: vulkan %ux%u, %u spp, %u dispatches, %u BLAS built, variant=%u\n",
+            e->width,e->height,samples,submitted,built,bits);
+  return NULL;
+}
+
+typedef struct Thread {
+  Vulkan vk;
+  const char *unavailable[2];
+#ifdef _WIN32
+  struct Thread *next;
+#endif
+} Thread;
+static pthread_once_t once=PTHREAD_ONCE_INIT;
+static pthread_key_t key;
+static bool ready;
+static atomic_uint_fast64_t serial=1;
+
+static void dispose(Thread *t) {
+  if (t) { bs_vk_close(&t->vk); free(t); }
+}
+
+#ifdef _WIN32
+// The FLS destructor can run under the Windows loader lock. Leave all
+// driver calls and FreeLibrary to the next render outside that callback.
+// At process shutdown the OS reclaims any remaining devices.
+static _Atomic(Thread *) retired;
+static void drop(void *p) {
+  Thread *t=p;
+  if (!t) return;
+  t->next=atomic_load(&retired);
+  while (!atomic_compare_exchange_weak(&retired,&t->next,t)) {}
+}
+static void collect(void) {
+  Thread *t=atomic_exchange(&retired,NULL);
+  while (t) {
+    Thread *next=t->next;
+    dispose(t);
+    t=next;
+  }
+}
+#else
+static void drop(void *p) { dispose(p); }
+#endif
+static void initialize(void) { ready=pthread_key_create(&key,drop)==0; }
+
+const char *pt_vulkan(Scene *s,Exposure *e,bool force) {
+  unsigned bits;
+  BS_CHECK(vk_supports(e,&bits));
+  pthread_once(&once,initialize);
+  if (!ready) return "cannot allocate Vulkan thread key";
+#ifdef _WIN32
+  collect();
+#endif
+  Thread *t=pthread_getspecific(key);
+  if (!t) {
+    t=calloc(1,sizeof *t);
+    if (!t || pthread_setspecific(key,t)) { free(t); return "cannot allocate Vulkan state"; }
+  }
+  Vulkan *v=&t->vk;
+  if (t->unavailable[force]) return t->unavailable[force];
+  if (!v->device) {
+    const char *error=bs_vk_device(v,force);
+    if (error) {
+      bs_vk_close(v);
+      t->unavailable[force]=error;
+      return error;
+    }
+  }
+  if (v->software && !force) return "software adapter";
+  BS_CHECK(capacity(v,e));
+  if (!s->vk_id) s->vk_id=atomic_fetch_add_explicit(&serial,1,memory_order_relaxed);
+  const char *error=expose(v,e,s->vk_id,bits);
+  // Never reuse partially submitted work, failed uploads or a lost device.
+  if (error) bs_vk_close(v);
+  return error;
+}

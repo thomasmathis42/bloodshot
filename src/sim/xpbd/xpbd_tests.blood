@@ -93,13 +93,13 @@ test "bloodshot.xpbd: draped silk vs leather over sphere and zero penetration" {
 
     let ws = XpbdWorld.new(cfg)
     let _ = ws.push_collider(XpbdCollider {
-        shape: .Sphere { radius }, pos: center, friction: 0.6, static_friction: 0.8,
+        shape: .Sphere { radius }, position: center, friction: 0.6, static_friction: 0.8,
     })
     let silk_b = ws.add_cloth_grid(spec, ClothMaterial.silk())
 
     let wl = XpbdWorld.new(cfg)
     let _ = wl.push_collider(XpbdCollider {
-        shape: .Sphere { radius }, pos: center, friction: 0.6, static_friction: 0.8,
+        shape: .Sphere { radius }, position: center, friction: 0.6, static_friction: 0.8,
     })
     let leather_b = wl.add_cloth_grid(spec, ClothMaterial.leather())
 
@@ -138,12 +138,27 @@ test "bloodshot.xpbd: draped silk vs leather over sphere and zero penetration" {
     assert ok
 }
 
+test "bloodshot.xpbd: a sheet with millimetre edges swings from its pins without shaking apart" {
+    let w = XpbdWorld.new(XpbdConfig { substeps: 60, damping: 0.0, air_density: 0.0, max_speed: 20.0, self_collision: false })
+    let sheet = w.add_cloth_grid(ClothGridSpec {
+        center: v3(0.0, 0.3, 0.0), width: 0.20, depth: 0.20, cols: 61, rows: 61,
+    }, ClothMaterial { density: 0.08, thickness: 0.0, bend_compliance: 2.0e5, ..ClothMaterial.silk() })
+    for i in 0..61u32 { w.pin(sheet.first_vertex + i) }
+    // The free edge drops at most as fast as a rigid door on its hinge.
+    let stats = XpbdStats {}
+    for _ in 0..5 {
+        stats = w.step(1.0 / 60.0)
+        assert stats.max_strain < 0.02
+        assert stats.max_speed < 1.6 * 9.81 * stats.time_s
+    }
+}
+
 test "bloodshot.xpbd: spinning sphere imparts tangential twist via Coulomb friction" {
     let center = v3(0.0, 0.25, 0.0)
     let radius: f32 = 0.20
     let w = XpbdWorld.new(XpbdConfig { substeps: 10, solver_iters: 1, damping: 0.05, air_density: 0.0 })
     let slot = w.push_collider(XpbdCollider {
-        shape: .Sphere { radius }, pos: center, friction: 0.9, static_friction: 1.1,
+        shape: .Sphere { radius }, position: center, friction: 0.9, static_friction: 1.1,
     })
     let mat = ClothMaterial { friction: 0.85, ..ClothMaterial.silk() }
     let _ = w.add_cloth_grid(ClothGridSpec {
@@ -156,7 +171,7 @@ test "bloodshot.xpbd: spinning sphere imparts tangential twist via Coulomb frict
 
     // Spin sphere rapidly around +Y.
     w.set_collider(slot, XpbdCollider {
-        shape: .Sphere { radius }, pos: center,
+        shape: .Sphere { radius }, position: center,
         angular_vel: v3(0.0, 6.0, 0.0), friction: 0.9, static_friction: 1.1,
     })
     for _ in 0..25 { let _ = w.step(dt) }
@@ -213,7 +228,7 @@ test "bloodshot.xpbd: plastic bending retains crease while elastic silk recovers
         air_density: 0.0, self_collision: false,
     }
     let foil = ClothMaterial {
-        bend_compliance: 0.2, plastic_yield_rad: 0.35, plastic_creep: 0.5,
+        bend_compliance: 0.2, plastic_yield_rad: 0.35, plastic_creep: 15.0,
         ..ClothMaterial.leather()
     }
     let elastic = ClothMaterial {
@@ -310,6 +325,36 @@ test "bloodshot.xpbd: cloth tears cleanly past tear_strain and stays intact belo
     assert close.len() == mesh.positions.len()
 }
 
+test "bloodshot.xpbd: over-stressed pinned-endpoint edges do not deactivate or count as tears" {
+    let w = XpbdWorld.new(XpbdConfig {
+        gravity: v3(0.0, 0.0, 0.0), substeps: 4, damping: 0.0,
+        air_density: 0.0, self_collision: false, max_tears_per_step: 8,
+    })
+    let mat = ClothMaterial { tear_strain: 0.10, stretch_compliance: 1.0e-5, ..ClothMaterial.linen() }
+    let b = w.add_cloth_grid(ClothGridSpec {
+        center: v3(0.0, 0.0, 0.0), width: 0.2, depth: 0.2, cols: 2, rows: 1,
+    }, mat)
+    let init_verts = w.particles.len()
+    let init_dists = w.dists.len()
+    let init_bends = w.bends.len()
+    assert init_dists > 0 && init_bends > 0
+    // Pin every vertex and stretch the grid to 2x width (100% strain >> 10% tear_strain).
+    for i in 0..b.vertex_count {
+        let vi = b.first_vertex + i
+        let p = w.particles[vi.to_u64()].pos
+        w.pin(vi)
+        w.set_pin_target(vi, v3(p.x * 2.0, p.y, p.z))
+    }
+    let st = w.step(1.0 / 60.0)
+    assert st.step_tears == 0
+    assert st.tear_count == 0
+    assert w.tear_count == 0
+    assert w.particles.len() == init_verts
+    assert w.dists.len() == init_dists
+    for i in 0..w.dists.len() { assert w.dists[i].active }
+    for i in 0..w.bends.len() { assert w.bends[i].active }
+}
+
 test "bloodshot.xpbd: pinned flag billows downwind with aerodynamic lift and flutter" {
     let w = XpbdWorld.new(XpbdConfig { substeps: 8, damping: 0.05, air_density: 1.225, self_collision: false })
     w.set_wind(XpbdWind {
@@ -320,7 +365,7 @@ test "bloodshot.xpbd: pinned flag billows downwind with aerodynamic lift and flu
     // Hang flag in the YZ plane so +X wind hits it and blows it downwind, pinned along top-left edge.
     let rot = RigidQuat.from_axis_angle(v3(1.0, 0.0, 0.0), 1.5707963)
     let flag = w.add_cloth_grid(ClothGridSpec {
-        center: v3(0.0, 1.0, 0.0), width: 0.6, depth: 0.4, cols, rows, rot,
+        center: v3(0.0, 1.0, 0.0), width: 0.6, depth: 0.4, cols, rows, rotation: rot,
     }, ClothMaterial.silk())
     let stride = cols + 1
     for r in 0..=rows {
@@ -433,10 +478,10 @@ test "bloodshot.xpbd: SimCache encode_state/decode_state resumes bit-identically
     let w = XpbdWorld.new(XpbdConfig { substeps: 6, solver_iters: 2, damping: 0.1, self_collision: true, seed: 42 })
     w.set_wind(XpbdWind { velocity: v3(2.0, 0.0, 0.5), gust_strength: 1.0 })
     let _ = w.push_collider(XpbdCollider { id: 1, shape: .Plane { normal: v3(0.0, 1.0, 0.0), offset: 0.0 } })
-    let _ = w.push_collider(XpbdCollider { id: 2, shape: .Sphere { radius: 0.12 }, pos: v3(0.0, 0.18, 0.0), angular_vel: v3(0.0, 2.0, 0.0) })
-    let _ = w.push_collider(XpbdCollider { id: 3, shape: .Box { half: v3(0.05, 0.05, 0.05) }, pos: v3(0.8, 0.05, 0.0) })
-    let _ = w.push_collider(XpbdCollider { id: 4, shape: .Cylinder { radius: 0.05, half_height: 0.1 }, pos: v3(-0.8, 0.1, 0.0) })
-    let _ = w.push_collider(XpbdCollider { id: 5, shape: .Capsule { radius: 0.04, half_height: 0.1 }, pos: v3(0.0, 0.15, 0.8) })
+    let _ = w.push_collider(XpbdCollider { id: 2, shape: .Sphere { radius: 0.12 }, position: v3(0.0, 0.18, 0.0), angular_vel: v3(0.0, 2.0, 0.0) })
+    let _ = w.push_collider(XpbdCollider { id: 3, shape: .Box { half: v3(0.05, 0.05, 0.05) }, position: v3(0.8, 0.05, 0.0) })
+    let _ = w.push_collider(XpbdCollider { id: 4, shape: .Cylinder { radius: 0.05, half_height: 0.1 }, position: v3(-0.8, 0.1, 0.0) })
+    let _ = w.push_collider(XpbdCollider { id: 5, shape: .Capsule { radius: 0.04, half_height: 0.1 }, position: v3(0.0, 0.15, 0.8) })
 
     let cloth = w.add_cloth_grid(ClothGridSpec {
         center: v3(0.0, 0.36, 0.0), width: 0.32, depth: 0.32, cols: 5, rows: 5,
@@ -481,4 +526,119 @@ test "bloodshot.xpbd: SimCache encode_state/decode_state resumes bit-identically
     let bad_magic = try { let _ = XpbdWorld.decode_state(b"NOTXPBD00000")?; false } catch { Error { .. } => true }
     let truncated = try { let _ = XpbdWorld.decode_state(snap.view_of()[0..20])?; false } catch { Error { .. } => true }
     assert bad_magic && truncated
+}
+
+test "bloodshot.xpbd: free-fall at 40 substeps stays within 0.1% at y = 0, 2, and 100 m" {
+    let exact = 0.5 * 9.81 * 1.0 * 1.0
+    let dt: f32 = 1.0 / 60.0
+    let max_rel = 0.0f64
+    for y0 in [0.0f32, 2.0f32, 100.0f32] {
+        let w = XpbdWorld.new(XpbdConfig {
+            gravity: v3(0.0, -9.81, 0.0), substeps: 40, solver_iters: 1,
+            damping: 0.0, air_density: 0.0, self_collision: false,
+        })
+        let tri = Mesh3D {}
+        tri.vertex(v3(0.0, y0, 0.0), v3(0.0, 1.0, 0.0), 0.0, 0.0)
+        tri.vertex(v3(0.2, y0, 0.0), v3(0.0, 1.0, 0.0), 1.0, 0.0)
+        tri.vertex(v3(0.0, y0, 0.2), v3(0.0, 1.0, 0.0), 0.0, 1.0)
+        tri.triangle(0, 2, 1)
+        let b = w.add_cloth_mesh(tri, ClothMaterial.silk())
+        for _ in 0..60 { let _ = w.step(dt) }
+        assert xpbd_all_finite(w)
+        let drop = y0.to_f64() - xpbd_mean_y(w, b).to_f64()
+        let rel = std.f64.abs(drop - exact) / exact
+        provide { std.sys.SystemStdio } {
+            std.sys.Stdio.eprintln("free-fall y0=${y0}: drop=${drop} exact=${exact} err_pct=${(drop - exact) / exact * 100.0}")
+        }
+        if rel > max_rel { max_rel = rel }
+    }
+    assert max_rel < 0.001
+}
+
+priv fn roller_world(radius: f32, rot: RigidQuat) -> (XpbdWorld, XpbdBody) {
+    let w = XpbdWorld.new(XpbdConfig {
+        gravity: v3(0.0, -9.81, 0.0), substeps: 12, solver_iters: 1,
+        damping: 0.02, air_density: 0.0, self_collision: false,
+    })
+    let _ = w.push_collider(XpbdCollider {
+        id: 1, shape: .Cylinder { radius, half_height: 0.25 },
+        position: v3(0.0, 0.0, 0.0), rotation: rot, friction: 0.15, static_friction: 0.20,
+    })
+    let mat = ClothMaterial { thickness: 0.003, ..ClothMaterial.silk() }
+    let body = w.add_cloth_grid(ClothGridSpec {
+        center: v3(0.0, radius + 0.004, 0.0), width: 0.22, depth: 0.10,
+        cols: 12, rows: 4, velocity: v3(0.8, -0.6, 0.0),
+    }, mat)
+    (w, body)
+}
+
+test "bloodshot.xpbd: step_shutter clears a curved cylinder at 180-deg close and replays bit-identically" {
+    let radius: f32 = 0.065
+    let rot = RigidQuat.from_axis_angle(v3(1.0, 0.0, 0.0), 0.5 * std.f32.PI).normalized()
+    let shape = XpbdShape.Cylinder { radius, half_height: 0.25 }
+    let dt: f32 = 1.0 / 60.0
+
+    let (wa, ba) = roller_world(radius, rot)
+    let (wb, bb) = roller_world(radius, rot)
+    let (wref, _) = roller_world(radius, rot)
+    let half_t: f32 = 0.0015
+    let saw_contact = false
+    let max_vert_pen: f32 = 0.0
+    let max_surf_pen: f32 = 0.0
+
+    for _ in 0..20 {
+        let open_mesh = wa.to_mesh(ba)
+        let (sa, close_a) = wa.step_shutter(ba, dt, 0.5)
+        let (sb, close_b) = wb.step_shutter(bb, dt, 0.5)
+        let sref = wref.step(dt)
+        if sa.solid_contacts > 0 { saw_contact = true }
+        assert sa.solid_contacts == sb.solid_contacts && sa.solid_contacts == sref.solid_contacts
+        assert sa.substeps == 12 && close_a.len() == open_mesh.positions.len()
+        assert close_a.len() == close_b.len()
+        for i in 0..close_a.len() {
+            let qa = close_a[i]
+            let qb = close_b[i]
+            assert qa.x == qb.x && qa.y == qb.y && qa.z == qb.z
+            let (d, _) = shape_signed_distance(shape, rot.inv_rotate(qa))
+            let pen = half_t - d
+            if pen > max_vert_pen { max_vert_pen = pen }
+            assert d >= half_t - 1.0e-5
+        }
+        // Check triangle edge midpoints and centroids stay outside the cylinder surface.
+        let n_tris = open_mesh.indices.len() / 3
+        for ti in 0..n_tris {
+            let pa = close_a[open_mesh.indices[ti * 3].to_u64()]
+            let pb = close_a[open_mesh.indices[ti * 3 + 1].to_u64()]
+            let pc = close_a[open_mesh.indices[ti * 3 + 2].to_u64()]
+            let probes = [
+                pa.add(pb).mul(0.5), pb.add(pc).mul(0.5), pc.add(pa).mul(0.5),
+                pa.add(pb).add(pc).mul(1.0 / 3.0),
+            ]
+            for pr in probes {
+                let (d, _) = shape_signed_distance(shape, rot.inv_rotate(pr))
+                if -d > max_surf_pen { max_surf_pen = -d }
+                assert d >= -1.0e-6
+            }
+        }
+    }
+    assert saw_contact && max_vert_pen <= 1.0e-5 && max_surf_pen <= 1.0e-6
+    let enc_a = wa.encode_state()
+    let enc_b = wb.encode_state()
+    let enc_ref = wref.encode_state()
+    assert std.bytes.eq(enc_a.view_of(), enc_b.view_of())
+    assert std.bytes.eq(enc_a.view_of(), enc_ref.view_of())
+
+    // Boundary shutter_frac, zero dt, and out-of-range body.
+    let open_now = wa.to_mesh(ba).positions
+    let (s0, c0) = wa.step_shutter(ba, 0.0, 0.5)
+    assert s0.substeps == 0 && c0.len() == open_now.len()
+    for i in 0..c0.len() { assert c0[i].x == open_now[i].x && c0[i].y == open_now[i].y && c0[i].z == open_now[i].z }
+    let (_, c_nan) = wa.step_shutter(ba, dt, std.f32.NAN)
+    for i in 0..c_nan.len() { assert c_nan[i].x == open_now[i].x && c_nan[i].y == open_now[i].y && c_nan[i].z == open_now[i].z }
+    let (_, c_end) = wa.step_shutter(ba, dt, 1.5)
+    let end_now = wa.to_mesh(ba).positions
+    assert c_end.len() == end_now.len()
+    for i in 0..c_end.len() { assert c_end[i].x == end_now[i].x && c_end[i].y == end_now[i].y && c_end[i].z == end_now[i].z }
+    let (_, c_bad) = wa.step_shutter(XpbdBody { id: 99, first_vertex: 0, vertex_count: 0 }, dt, 0.5)
+    assert c_bad.is_empty()
 }

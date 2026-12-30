@@ -296,3 +296,76 @@ test "perf godot: target offsets take priority" {
     assert report.checks.skeleton.ok
     assert report.checks.skeleton.detail.contains("target rest")
 }
+
+priv fn godot_drift_positions(xs: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.with_capacity(xs.len() * 6u64)
+    for x in xs {
+        out.push(x)
+        out.push(0.0)
+        out.push(0.0)
+        out.push(x)
+        out.push(0.0)
+        out.push(0.0)
+    }
+    out
+}
+
+test "perf godot: side drift coalesces adjacent, unsorted, and overlapping spans and pads" {
+    let slide = godot_drift_positions([0.0, 0.05, 0.10, 0.15, 0.20])
+    let two_steps = godot_drift_positions([0.0, 0.0, 0.10, 0.20, 0.20])
+    let no_mask: [bool; 5] = [false, false, false, false, false]
+    let no_spans: [PerfGodotSpan; 0] = []
+    let no_pads: [PerfGodotPad; 0] = []
+    let spec = PerfGodotDriftSpec { stride: 2u64, feet: 0u64, frames: 5u64 }
+
+    let split_spans = [
+        PerfGodotSpan { start: 0, stop: 1 },
+        PerfGodotSpan { start: 1, stop: 2 },
+        PerfGodotSpan { start: 2, stop: 3 },
+        PerfGodotSpan { start: 3, stop: 4 },
+        PerfGodotSpan { start: 4, stop: 5 },
+    ]
+    let unsorted_spans = [PerfGodotSpan { start: 3, stop: 5 }, PerfGodotSpan { start: 0, stop: 3 }]
+    let overlap_spans = [PerfGodotSpan { start: 0, stop: 3 }, PerfGodotSpan { start: 2, stop: 5 }]
+    let gap_spans = [PerfGodotSpan { start: 0, stop: 2 }, PerfGodotSpan { start: 3, stop: 5 }]
+    assert ((perf_godot_side_drift(slide.view_of(), split_spans, no_pads, no_mask, spec) ?? -1.0) - 0.20).abs() < 1.0e-12
+    assert ((perf_godot_side_drift(slide.view_of(), unsorted_spans, no_pads, no_mask, spec) ?? -1.0) - 0.20).abs() < 1.0e-12
+    assert ((perf_godot_side_drift(slide.view_of(), overlap_spans, no_pads, no_mask, spec) ?? -1.0) - 0.20).abs() < 1.0e-12
+    assert ((perf_godot_side_drift(two_steps.view_of(), gap_spans, no_pads, no_mask, spec) ?? -1.0)).abs() < 1.0e-12
+
+    let split_pads = [PerfGodotPad { start: 0, stop: 2 }, PerfGodotPad { start: 2, stop: 5 }]
+    let unsorted_pads = [
+        PerfGodotPad { start: 3, stop: 5 },
+        PerfGodotPad { start: 0, stop: 1 },
+        PerfGodotPad { start: 1, stop: 3 },
+    ]
+    let overlap_pads = [PerfGodotPad { start: 0, stop: 3 }, PerfGodotPad { start: 2, stop: 5 }]
+    let gap_pads = [PerfGodotPad { start: 0, stop: 2 }, PerfGodotPad { start: 3, stop: 5 }]
+    assert ((perf_godot_side_drift(slide.view_of(), no_spans, split_pads, no_mask, spec) ?? -1.0) - 0.20).abs() < 1.0e-12
+    assert ((perf_godot_side_drift(slide.view_of(), no_spans, unsorted_pads, no_mask, spec) ?? -1.0) - 0.20).abs() < 1.0e-12
+    assert ((perf_godot_side_drift(slide.view_of(), no_spans, overlap_pads, no_mask, spec) ?? -1.0) - 0.20).abs() < 1.0e-12
+    assert ((perf_godot_side_drift(two_steps.view_of(), no_spans, gap_pads, no_mask, spec) ?? -1.0)).abs() < 1.0e-12
+
+    // Existing pad range and flat-foot mask overlap validation stay intact.
+    for bad in [
+        PerfGodotPad { start: -1, stop: 2 },
+        PerfGodotPad { start: 2, stop: 2 },
+        PerfGodotPad { start: 3, stop: 1 },
+        PerfGodotPad { start: 0, stop: 6 },
+    ] {
+        assert perf_godot_side_drift(slide.view_of(), no_spans, [bad], no_mask, spec).is_none()
+    }
+    let masked: [bool; 5] = [false, false, true, false, false]
+    assert perf_godot_side_drift(slide.view_of(), no_spans, [PerfGodotPad { start: 1, stop: 3 }], masked, spec).is_none()
+
+    // End-to-end: isolating a drifted frame inside a 1-frame split interval still fails support.
+    let fit = perf_godot_json_decode(
+        r#"{"support":{"intervals":{"left":[[0,2],[2,3],[3,5]],"right":[[6,12]]},"supported_frames":11}}"#
+    )?
+    let opts = PerfGodotTestOpts { seek_2_12_dx: 0.01 }
+    let rt = perf_godot_test_rt(opts)?
+    let mo = perf_godot_test_mo(opts)
+    let check = perf_godot_support(fit, mo, rt)?
+    assert !check.ok
+    assert check.detail.contains("planted ankle/toe drifts")
+}

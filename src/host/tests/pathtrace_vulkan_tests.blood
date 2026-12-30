@@ -1,0 +1,173 @@
+/// Linux/Windows native trace probes. The missing-driver case also runs on
+/// CPU-only Linux. Set BLOODSHOT_TRACE=vulkan to require the live ICD tests.
+namespace bloodshot
+
+priv fn vulkan_panel(moving: bool) needs { Host } fails { Error } {
+    let g = Geometry3D {}
+    let panel = g.add(Mesh3D.panel())
+    let s = Scene3D {}
+    s.begin(
+        Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 45.0 },
+        Trace3D { spp: 1u32, bounces: 1u32 },
+    )
+    if moving {
+        s.moving_instance(panel, Transform3D {}, Transform3D.at(v3(0.2, 0.0, 0.0)), Material3D {})
+    } else {
+        s.instance(panel, Transform3D {}, Material3D {})
+    }
+    let _ = trace_size(g, s, 8u32, 8u32)?
+}
+
+test "bloodshot: forced Vulkan rejects motion before discovery and fails closed without an ICD" {
+    if std.os.target_os() != 0u8 { return }
+    provide { Host, std.sys.SystemEnv, std.sys.SystemProcess } {
+        if std.sys.Env.var("BLOODSHOT_VULKAN_ERROR_CHILD") is .Some(_) {
+            for moving in [true, false] {
+                let reason = try {
+                    vulkan_panel(moving)?
+                    ""
+                } catch { Error { detail, .. } => detail }
+                assert reason.contains("Vulkan")
+                if moving { assert reason.contains("moving instances") }
+            }
+            return
+        }
+        let cmd = std.sys.command("/usr/bin/env")
+        cmd.args = [
+            "BLOODSHOT_TRACE=vulkan", "BLOODSHOT_VULKAN_ERROR_CHILD=1",
+            "VK_DRIVER_FILES=/nonexistent-bloodshot-icd.json",
+            "VK_ICD_FILENAMES=/nonexistent-bloodshot-icd.json",
+            std.sys.Process.self_path()?,
+        ]
+        let i = 0u64
+        while std.sys.Env.arg(i) is .Some(a) {
+            cmd.args.push(a)
+            i += 1
+        }
+        let out = std.sys.Process.run_status(cmd)?
+        if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
+            fail err(ErrorKind.Host, "Vulkan error probe: ${out.stderr} ${out.stdout}")
+        }
+    }
+}
+
+test "bloodshot: Vulkan cutout candidates share a mesh with an opaque draw and preserve sample order" {
+    if std.os.target_os() == 1u8 { return }
+    provide { Host, std.sys.SystemEnv } {
+        if (std.sys.Env.var("BLOODSHOT_TRACE") ?? "") != "vulkan" { return }
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let mask = g.image(1u32, 1u32, [128u8, 0, 0, 255])?
+        for cutoff in [0.5f32, 0.51f32, 0.0f32] {
+            let s = Scene3D {}
+            s.begin(
+                Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 5.0 },
+                Trace3D { spp: 33u32, bounces: 1u32, firefly_limit: 0.0, sample_key: .Some(7u64) },
+            )
+            s.instance(panel, Transform3D.at(v3(0.0, 0.0, 1.0)), Material3D {
+                alpha_map: mask, alpha_cutoff: cutoff, emission: v3(1.0, 0.0, 0.0)
+            })
+            s.instance(panel, Transform3D {}, Material3D { emission: v3(0.0, 1.0, 0.0) })
+            let a = trace_size(g, s, 17u32, 11u32)?
+            let b = trace_size(g, s, 17u32, 11u32)?
+            let sum = 0.0f32
+            for i in 0..a.len()/4 {
+                assert a[4*i] == b[4*i]
+                assert (a[4*i]+a[4*i+1]-1.0).abs() < 0.00001
+                sum += a[4*i]
+            }
+            let expected = if cutoff == 0.0 { 128.0f32/255.0 } else if cutoff == 0.5 { 1.0f32 } else { 0.0f32 }
+            assert (sum/187.0-expected).abs() < 0.03
+        }
+    }
+}
+
+test "bloodshot: Vulkan 24-panel illumination agrees with the analytic diffuse view factor" {
+    if std.os.target_os() == 1u8 { return }
+    provide { Host, std.sys.SystemEnv } {
+        if (std.sys.Env.var("BLOODSHOT_TRACE") ?? "") != "vulkan" { return }
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        // Look through the center of a 3 by 2 light at a white Lambertian
+        // plane one unit away. A narrow field approximates its center point.
+        for depth in [1u32, 2u32] {
+            let s = Scene3D {}
+            s.begin(
+                Camera3D { eye: v3(0.0, 0.0, 0.5), target: v3(0.0, 0.0, 0.0), focus_distance: 0.5, fov_y_deg: 2.0 },
+                Trace3D { spp: 256u32, bounces: depth, firefly_limit: 0.0 },
+            )
+            s.instance(panel, Transform3D {}, Material3D { albedo: v3(1.0, 1.0, 1.0), base_ior: 1.0 })
+            for i in 0..24 {
+                let x = (i % 6).to_f32() * 0.5 - 1.25
+                let y = (i / 6).to_f32() * 0.5 - 0.75
+                s.softbox(panel, v3(x, y, 1.0), v3(0.5, 0.0, 0.0), v3(0.0, -0.5, 0.0), v3(1.0, 1.0, 1.0))
+            }
+            let rgba = trace_size(g, s, 19u32, 13u32)?
+            let red = 0.0f32
+            for i in 0..rgba.len()/4 { red += rgba[4*i] }
+            // Integral of 1 / (pi * (1 + x*x + y*y)^2) over the rectangle.
+            // At one bounce NEE stands alone. At two it shares the estimate
+            // with the BSDF ray, so a missing MIS term fails one of the two.
+            assert (red / 247.0 - 0.63506454).abs() < 0.00635
+        }
+    }
+}
+
+test "bloodshot: Vulkan cutouts filter shadow candidates on camera-hidden instances" {
+    if std.os.target_os() == 1u8 { return }
+    provide { Host, std.sys.SystemEnv } {
+        if (std.sys.Env.var("BLOODSHOT_TRACE") ?? "") != "vulkan" { return }
+        let g = Geometry3D {}
+        let panel = g.add(Mesh3D.panel())
+        let mask = g.image(1u32, 1u32, [128u8, 0, 0, 255])?
+        for cutoff in [0.5f32, 0.51f32] {
+            let s = Scene3D {}
+            s.begin(
+                Camera3D { eye: v3(0.0, 0.0, 1.0), target: v3(0.0, 0.0, 0.0), focus_distance: 1.0, fov_y_deg: 5.0 },
+                Trace3D { spp: 4u32, bounces: 1u32, firefly_limit: 0.0 },
+            )
+            s.instance(panel, Transform3D {}, Material3D { albedo: v3(1.0, 1.0, 1.0), base_ior: 1.0 })
+            s.instance(panel, Transform3D.at(v3(0.0, 0.0, 0.5)), Material3D {
+                camera_visible: false, alpha_map: mask, alpha_cutoff: cutoff, emission: v3(0.0, 1.0, 0.0)
+            })
+            s.softbox(panel, v3(0.0, 0.0, 1.5), v3(0.5, 0.0, 0.0), v3(0.0, -0.5, 0.0), v3(10.0, 0.0, 0.0))
+            let rgba = trace_size(g, s, 8u32, 8u32)?
+            for i in 0..rgba.len()/4 {
+                assert rgba[4*i+1] == 0.0
+                if cutoff == 0.5 { assert rgba[4*i] == 0.0 }
+                else { assert rgba[4*i] > 0.2 }
+            }
+        }
+    }
+}
+
+test "bloodshot: two stochastic cutouts in one mesh transmit independently" {
+    if std.os.target_os() == 1u8 { return }
+    provide { Host, std.sys.SystemEnv } {
+        if (std.sys.Env.var("BLOODSHOT_TRACE") ?? "") != "vulkan" { return }
+        let g = Geometry3D {}
+        let sheets = Mesh3D.panel()
+        for i in 0..4 {
+            let u = (i % 2).to_f32()
+            let v = (i / 2).to_f32()
+            sheets.vertex(v3(u - 0.5, v - 0.5, 0.25), v3(0.0, 0.0, 1.0), u, v)
+        }
+        sheets.triangle(4, 5, 6)
+        sheets.triangle(6, 5, 7)
+        let pair = g.add(move sheets)
+        let panel = g.add(Mesh3D.panel())
+        let mask = g.image(1u32, 1u32, [128u8, 0, 0, 255])?
+        let s = Scene3D {}
+        s.begin(
+            Camera3D { eye: v3(0.0, 0.0, 3.0), target: v3(0.0, 0.0, 0.0), focus_distance: 3.0, fov_y_deg: 5.0 },
+            Trace3D { spp: 64u32, bounces: 1u32, firefly_limit: 0.0 },
+        )
+        s.instance(pair, Transform3D.at(v3(0.0, 0.0, 1.0)), Material3D { alpha_map: mask, alpha_cutoff: 0.0 })
+        s.instance(panel, Transform3D {}, Material3D { emission: v3(1.0, 0.0, 0.0) })
+        let rgba = trace_size(g, s, 17u32, 11u32)?
+        let red = 0.0f32
+        for i in 0..rgba.len()/4 { red += rgba[4*i] }
+        let pass = 127.0f32 / 255.0
+        assert (red / 187.0 - pass*pass).abs() < 0.025
+    }
+}

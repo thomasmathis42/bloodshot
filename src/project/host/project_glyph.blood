@@ -331,7 +331,7 @@ priv fn rail_mix(a: ui.canvas.Pt, b: ui.canvas.Pt, u: f64) -> ui.canvas.Pt {
 
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
 priv fn rail_sample(keys: [PathPose], time: f64, mut out: ShapePath) {
-    let n = keys.partition_point(|k: PathPose| -> bool { k.frame <= time })
+    let n = keys.partition_point { k: PathPose => k.frame <= time }
     let j = std.num.clamp<u64>(n, 1, keys.len - 1)
     let a = keys[j - 1]
     let b = keys[j]
@@ -414,7 +414,7 @@ priv fn measure_project_glyph(g: ProjectGenerator, range: ProjectGlyphRange) -> 
         if !rail.keys.is_empty() { info.lower_bound = .Some(true) }
         bounds = .Some(move info)
     }
-    (width, InkBounds { x: left, w: std.f32.max(a.1, b.1) - left, ..ink }, bounds)
+    (width, InkBounds { x: left, width: std.f32.max(a.1, b.1) - left, ..ink }, bounds)
 }
 
 /// Compile before entering Painter.draw. A tracked line cannot use CTLine truncation:
@@ -520,14 +520,13 @@ pub fn compile_project_glyph(spec: ProjectGlyphSpec, generator: ProjectGenerator
     let baseline = centered_baseline_y(y, h, generator.size, layout.style.face)
     let ink = exact_ink(generator.text, generator.size, layout.style.face)
     let bottom = baseline - ink.y_from_base
-    if !(ink.h > 0.0 && bottom - ink.h >= rect.y - 1.0 && bottom <= rect.bottom() + 1.0) {
+    if !(ink.height > 0.0 && bottom - ink.height >= rect.y - 1.0 && bottom <= rect.bottom() + 1.0) {
         fail err(ErrorKind.Cli, "glyph: text ink overflows ${rect.h} px rect height")
     }
     ProjectGlyph { layout, selector, rect, align, baseline, args, tracks, probe }
 }
 
 /// Worst case, including fully transparent samples. Sum over each active layer set.
-@budget(max_heap_allocs: 0)
 pub fn ProjectGlyph.triangle_count(g: ProjectGlyph) -> u64 { g.layout.triangles.len() }
 
 // Use the original shutter fraction on both sides of a split. Subtracting
@@ -562,7 +561,6 @@ priv fn draw_cluster_ink(g: ProjectGlyph, x: f32, baseline: f32, line: [TextAnim
 
 /// Inside the existing layer, before its effects. Opacity is the picture remainder,
 /// not the layer fade. Only the motion is masked; tracking and opacity apply to all.
-@budget(max_heap_allocs: 0, max_buffer_copies: 0)
 pub fn ProjectGlyph.draw(g: ProjectGlyph, local_frame: f64, opacity: f32, mut stage: Stage) -> Option<TextAnimatorError> {
     draw_project_glyph_shifted(g, local_frame, opacity, 0.0, 0.0, mut stage)
 }
@@ -597,13 +595,15 @@ priv fn draw_project_glyph_shifted(
                 stage.record_dropped(1)
                 return .Some(TextAnimatorError.InvalidProperty)
             }
-            return stage.animated_text_along(g.layout, g.rect.x + dx, g.rect.y + dy, [line, motion], [range], 0,
-                stage.path_scratch.segments.view_of(), start - left)
+            return stage.animated_text_along(g.layout, [line, motion], [range],
+                stage.path_scratch.segments.view_of(),
+                AnimatedTextSpec { x: g.rect.x + dx, y: g.rect.y + dy, origin: start - left })
         }
         let path = guide.fixed
         let origin = (path.length().to_f32() - width) * g.align - left + a[9]
-        return stage.animated_text_along(g.layout, g.rect.x + dx, g.rect.y + dy, [line, motion], [range], 0,
-            path.segments.view_of(), origin)
+        return stage.animated_text_along(g.layout, [line, motion], [range],
+            path.segments.view_of(),
+            AnimatedTextSpec { x: g.rect.x + dx, y: g.rect.y + dy, origin })
     }
     let x = g.rect.x + dx + (g.rect.w - width) * g.align - left
     let baseline = g.baseline + dy

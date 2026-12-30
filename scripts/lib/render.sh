@@ -88,8 +88,9 @@ area >=4096 px², a single key and no exclusions. Pick stationary texture on the
 same plane. The artwork still maps from the ROI or its own pin.surface.
 Example: bloodshot track --input shot.mov --to 360 --reference 80 --roi 640,590,460,250 --model homography --adaptive --mask wood.json > plane.json
 
-Before the reference: at most 256 pictures and 512 MiB of gray pixels
-(64 pictures at UHD). Bidirectional mode accepts up to 4096x2160 pixels.
+Before the reference: buffered up to 512 MiB of gray pixels at a time
+(64 pictures per chunk at UHD), decoding longer spans backward in chunks.
+Bidirectional mode accepts up to 4096x2160 pixels.
 Anchor JSON on stdout: chronological rows. Each 3x3 matrix maps from the reference,
 which is recorded when different from START. Only --recover and --adaptive can resume after loss.
 Draw pin surfaces on the reference; pin.in remains an absolute picture.
@@ -279,7 +280,7 @@ BLOOD
     # Use the scene constructor each main hands to run_cli (including optional arguments).
     while IFS= read -r film; do
       resolve_example "$film"
-      builder="$(sed -nE '/^(pub )?fn main\(/,/^}/s/.*Result\.Ok\(([[:alnum:]_]+\((\.None)?\))\?\).*/\1/p' "$EXAMPLE_FILE")"
+      builder="$(sed -nE '/^(pub )?fn main\(/,/^}/s/.*(Result\.Ok|run_cli)\(([[:alnum:]_]+\((\.None)?\))\?\).*/\2/p' "$EXAMPLE_FILE" | head -n 1)"
       # Parameterized films resolve overrides in main; use their default constructor here.
       if [[ -z "$builder" ]] && grep -qE "^(pub )?fn ${film}_scene\(\)" "$EXAMPLE_FILE"; then
         builder="${film}_scene()"
@@ -322,10 +323,12 @@ usage: bloodshot render <film> [out.mp4] [options]
   --from 500ms --to 2.5s        Or use timestamps; bare numbers are milliseconds
   --fps 60 --size 1920x1080     Output rate and dimensions
   --shutter-samples auto        Or 1..16; --shutter-deg 0..360
+  --shutter-range 0..60:8       Per-range [START, END) shutter taps (1..16); repeatable or comma-separated
   --set SPOT_IN=+500ms          Adjust a named cue. See bloodshot params <film>.
   --around SPOT_IN              Render the revised action. --from or --to overrides that edge.
   --pad 250ms                   Add pre/post-roll to the cue (or f12 for twelve frames on each side)
   --beat NAME | --chunk k/N     Isolate a beat or a GOP-aligned part
+  --resume                      Stage frames atomically and skip completed ones after interruption
   --backend auto|avfoundation|ffmpeg|vaapi|nvenc|mf   --no-audio   --timeout SECONDS
   --preset master|print|prores|web-vp9|social-x|draft|previs
 Example: ./scripts/bloodshot render copper_relay target/cut.mp4 --from f30 --to f150
@@ -353,8 +356,8 @@ USAGE
         render_flags+=("$1")
         if [[ $# -gt 1 && "${2:-}" != --* ]]; then
           case "$1" in
-            --still|--stills|--temporal-merge|--views|--at|--strip|--cols|--frames|--beats|--fps|--size|--scale|--backend|--crf|\
-            --film-grain|--beat|--around|--pad|--from|--to|--audio-out|--preset|--chunk|--shutter-samples|\
+            --still|--stills|--trace-detail|--temporal-merge|--views|--at|--strip|--cols|--frames|--beats|--fps|--size|--scale|--backend|--crf|\
+            --film-grain|--beat|--around|--pad|--from|--to|--audio-out|--audio-copy|--preset|--chunk|--shutter-samples|--shutter-range|\
             --shutter-deg|--shutter-kernel|--dump-layout|--crop|--out|-o|--render|--set|--params-json|\
             --pick|--pick-dist|--export-glb)
               render_flags+=("$2")

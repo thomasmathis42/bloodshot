@@ -20,7 +20,11 @@ Schedule a track in the constructor, keep the `Prop` on the rig, and put `seq.co
 ```blood
 priv fn slide(mut seq: bloodshot.Seq) -> bloodshot.Prop {
     let x = seq.prop("caption.x", 84.0)
-    x.ease_at(mut seq, bloodshot.ms(250), bloodshot.ms(420), 168.0, bloodshot.Ease.snap())
+    x.ease_at(mut seq, 168.0, bloodshot.EaseSpan {
+        at_ns: bloodshot.ms(250),
+        duration_ns: bloodshot.ms(420),
+        ease: bloodshot.Ease.snap(),
+    })
     x
 }
 ```
@@ -46,7 +50,7 @@ Separate the **route** from its **speed**. [PointTrack.compile](../../../src/cor
 
 For a held drawing under a moving camera, make `let cel = bloodshot.ExprTime.at(sample.t_ns).posterize_time(12u32, 1u32)`. Read [ScalarTrack](../../../src/core/anim/keyframes.blood) or `PointTrack` with `value_at_time(cel)`; sample the camera on the original clock. [ExprTime](../../../src/core/anim/expressions.blood) applies offsets and holds in call order. `loop_in` and `loop_out` operate outside the authored keys.
 
-**Stop the world under a live camera.** In `pkg/time/time_ramp.blood`, `time.TimeRamp.compile` binds output frames to source frames with signed rates. `exposure` maps the open, center and close through the ramp. Use `first_crossing` for a cue that fires once even if the source reverses.
+**Stop the world under a live camera.** In `pkg/timeline/time_ramp.blood`, `timeline.TimeRamp.compile` binds output frames to source frames with signed rates. `exposure` maps the open, center and close through the ramp. Use `first_crossing` for a cue that fires once even if the source reverses.
 
 **Schedule the end of the spring.** From rest at critical damping, residual distance is `D × (1 + ωt) × exp(−ωt)`, `ω = 2π / duration`. A 420 px camera move with a 0.56 s spring still has 5.71 px to go at nominal duration. Allow **49 frames** at 60 fps to get within 0.5 px. Check with the [Blood calculator](../scripts/shot):
 
@@ -62,4 +66,4 @@ skills/bloodshot/scripts/shot spring 420 --duration 0.56 --tolerance 0.5 --fps 6
 
 ## Close a loop
 
-For N output frames, ensure virtual **frame N matches frame 0**: position, velocity, gaze, emitter phase, light and sound. Deliver `[0,N)`. Compare the `N−1 → 0` transition against `0 → 1` so the wrap takes one natural step with neither a duplicate-frame hitch nor a jump. Include births from the previous cycle, warm the simulation to a repeatable state, fold audio tails with `Score.bounce_loop` and [test the decoded seam](qa.md#inspect-the-decode).
+For N output frames, ensure virtual **frame N matches frame 0**: position, velocity, gaze, emitter phase, light and sound. Deliver `[0,N)`. Compare the `N−1 → 0` transition against `0 → 1` so the wrap takes one natural step with neither a duplicate-frame hitch nor a jump. Include births from the previous cycle, warm the simulation to a repeatable state, pass `--loop` when rendering or taking `--stills` so centered motion-blur shutter taps and `ShutterMode.Auto` probes wrap across the seam (unless `Scene.cuts` declares a cut at `0` or `duration_ns`), fold audio tails with `Score.bounce_loop` and [test the decoded seam](qa.md#inspect-the-decode).

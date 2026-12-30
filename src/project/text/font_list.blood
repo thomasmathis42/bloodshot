@@ -421,7 +421,7 @@ priv fn proj_fl_rank_cmp(a: u64, b: u64, faces: [ProjFlFace], query: str) -> Ord
 priv fn proj_fl_matches(query: str) -> Vec<ProjFlFace> needs { Host } fails { ProjError } {
     let rows_opt = proj_os_fonts_list()
     let .Some(rows) = rows_opt else {
-        fail proj_delegate("CoreText font catalog unavailable")
+        fail proj_delegate("system font catalog unavailable")
     }
     let terms = proj_fl_words(query)
     let faces: Vec<ProjFlFace> = []
@@ -458,7 +458,7 @@ priv fn proj_fl_matches(query: str) -> Vec<ProjFlFace> needs { Host } fails { Pr
     }
     let order: Vec<u64> = []
     for i in 0..faces.len() { order.push(i) }
-    order.sort_by(|a: u64, b: u64| -> Ordering { proj_fl_rank_cmp(a, b, faces.view_of(), query) })
+    order.sort_by { a: u64, b: u64 => proj_fl_rank_cmp(a, b, faces.view_of(), query) }
     let out: Vec<ProjFlFace> = Vec.with_capacity(faces.len())
     for i in 0..order.len() {
         let idx = order[i]
@@ -478,7 +478,7 @@ priv fn proj_fl_matches(query: str) -> Vec<ProjFlFace> needs { Host } fails { Pr
 
 priv fn proj_fl_rejection(name: str, path: str) -> str
     needs { std.sys.Fs, std.sys.Process, Host } fails { ProjError } {
-    if path.len() == 0 { return "CoreText did not report a local font file" }
+    if path.len() == 0 { return "system font catalog did not report a local font file" }
     let face = PJson.Null
     let failed = false
     let reason = ""
@@ -518,7 +518,7 @@ priv fn proj_fl_replace_all(text: str, needle: str, repl: str) -> str {
     out.to_str() ?? text.clone()
 }
 
-/// Dispatch `fonts`: search installed CoreText faces and report exact project names.
+/// Dispatch `fonts`: search installed system faces and report exact project names.
 priv fn proj_dispatch_fonts(args: [str]) -> str
     needs { std.sys.Fs, std.sys.Process, Host } fails { ProjError } {
     let k: u64 = if args.len() > 0 && args[0] == "fonts" { 1u64 } else { 0u64 }
@@ -541,13 +541,13 @@ priv fn proj_dispatch_fonts(args: [str]) -> str
             while i < args.len() { pos.push(args[i].clone()); i += 1 }
             break
         } else if a.starts_with("-") && a.len() > 1 {
-            fail proj_delegate("flag ${a}")
+            fail project_usage("unrecognized argument: ${a}")
         } else {
             pos.push(a.clone())
         }
         i += 1
     }
-    if pos.len() > 0 { fail proj_delegate("unexpected argument ${pos[0]}") }
+    if pos.len() > 0 { fail project_usage("unrecognized argument: ${pos[0]}") }
     let _ = proj_integer(PJson.Int(limit), "limit", 1, 50)?
     let query = proj_ascii_lower(proj_fl_strip(search))
     let faces = proj_fl_matches(query)?

@@ -76,7 +76,27 @@ fn inverseDirection(d:vec3f)->vec3f {
 }
 fn overlaps(b:Node,o:vec3f,inv:vec3f,end:f32)->bool {
     let p=(b.low-o)*inv;let q=(b.high-o)*inv;
-    return max(0.,peak(min(p,q)))<=min(end,-peak(-max(p,q)));
+    return max(0.,peak(min(p,q)))<=min(end,-peak(-max(p,q)))*1.0000004;
+}
+// Canonical endpoint order keeps shared edges strictly antisymmetric under FMA.
+fn wtEdge(p:vec2f,q:vec2f)->f32 {
+    if(all(p==q)) {return 0.;}
+    let flip=(p.x>q.x) || (p.x==q.x && p.y>q.y);
+    let a=select(p,q,flip);let b=select(q,p,flip);
+    let e=a.x*b.y-a.y*b.x;
+    return select(e,-e,flip);
+}
+// Plane-equation hit distance from the two shortest edges avoids cancellation
+// in Woop's sheared-z sum on wide or high-aspect-ratio triangles.
+fn triPlaneT(d:vec3f,v0:vec3f,v1:vec3f,v2:vec3f,a:vec3f,b:vec3f,c:vec3f,fallback:f32)->f32 {
+    let e0=v1-v0;let e1=v2-v1;let e2=v0-v2;
+    let l0=dot(e0,e0);let l1=dot(e1,e1);let l2=dot(e2,e2);
+    var ng=cross(e0,e1);var p=b;
+    if(l0>=l1 && l0>=l2) {ng=cross(e1,e2);p=c;}
+    else if(l1>=l2) {ng=cross(e2,e0);p=a;}
+    let dn=dot(d,ng);let num=dot(p,ng);
+    if(abs(dn)>=1.e-30 && abs(dn)<1.e30 && abs(num)<1.e30) {return num/dn;}
+    return fallback;
 }
 fn closeOffset(span:u32)->u32 {
     return select(0u,span&BS_SPAN_COUNT_MASK,(span&BS_SPAN_MOVING)!=0u);
@@ -109,6 +129,14 @@ fn traverse(r:Ray,t:f32,mask:u32,start:f32,end:f32)->Hit {
             let o=(r.o-m.origin)*m.dual;
             let d=r.d*m.dual;
             let invD=inverseDirection(d);
+            let ad=abs(d);
+            let kz=select(select(2u,1u,ad.y>=ad.z),0u,ad.x>=ad.y && ad.x>=ad.z);
+            var kx=select(kz+1u,0u,kz==2u);
+            var ky=select(kx+1u,0u,kx==2u);
+            let dz=d[kz];
+            if(dz==0.) {continue;}
+            if(dz<0.) {let tmp=kx;kx=ky;ky=tmp;}
+            let sz=1./dz;let sx=d[kx]*sz;let sy=d[ky]*sz;
             var k=objects[id].mesh;
             while(k!=none) {
                 let b=nodeAt(k);
@@ -118,23 +146,24 @@ fn traverse(r:Ray,t:f32,mask:u32,start:f32,end:f32)->Hit {
                 let count=indexAt(b.list);
                 for(var u=0u;u<count;u++) {
                     let ix=b.list+4u*u+1u;
-                    let p=position(indexAt(ix),delta,t);
-                    let ab=position(indexAt(ix+1u),delta,t)-p;
-                    let ac=position(indexAt(ix+2u),delta,t)-p;
-                    let z=cross(d,ac);
-                    let det=dot(ab,z);
-                    if(abs(det)<1.e-28) {continue;}
-                    let s=o-p;
-                    let invDet=1./det;
-                    let x=dot(s,z)*invDet;
-                    if(x<0. || x>1.) {continue;}
-                    let q=cross(s,ab);
-                    let y=dot(d,q)*invDet;
-                    if(y<0. || x+y>1.) {continue;}
-                    let dist=dot(ac,q)*invDet;
+                    let v0=position(indexAt(ix),delta,t);
+                    let v1=position(indexAt(ix+1u),delta,t);
+                    let v2=position(indexAt(ix+2u),delta,t);
+                    let va=v0-o;let vb=v1-o;let vc=v2-o;
+                    let pa=vec2f(va[kx]-sx*va[kz],va[ky]-sy*va[kz]);
+                    let pb=vec2f(vb[kx]-sx*vb[kz],vb[ky]-sy*vb[kz]);
+                    let pc=vec2f(vc[kx]-sx*vc[kz],vc[ky]-sy*vc[kz]);
+                    let u0=wtEdge(pc,pb);
+                    let u1=wtEdge(pa,pc);
+                    let u2=wtEdge(pb,pa);
+                    if((u0<0. || u1<0. || u2<0.) && (u0>0. || u1>0. || u2>0.)) {continue;}
+                    let det=u0+u1+u2;
+                    if(det==0.) {continue;}
+                    let tw=(u0*(sz*va[kz])+u1*(sz*vb[kz])+u2*(sz*vc[kz]))/det;
+                    let dist=triPlaneT(d,v0,v1,v2,va,vb,vc,tw);
                     if(!(dist>start && dist<=h.t)) {continue;}
                     if(dist==h.t && (id>h.id || (id==h.id && indexAt(ix+3u)>=indexAt(h.index+3u)))) {continue;}
-                    h=Hit(dist,vec2f(x,y),id,ix);
+                    h=Hit(dist,vec2f(u1/det,u2/det),id,ix);
                     if(mask==2u) {return h;}
                 }
             }

@@ -29,17 +29,84 @@ id<MTLCommandQueue> bs_metal_queue(void);
 // one compile.
 id<MTLComputePipelineState> bs_metal_compile_pipeline(NSString *source, NSString *fn_name, char *err_buf, size_t err_cap);
 
+// Truncated 128-bit SHA-256 key for optional MTLBinaryArchive pipeline caches (metal_archive_mac.m).
+typedef struct {
+    uint64_t hi;
+    uint64_t lo;
+} BsMetalDigest;
+
+typedef struct {
+    const char *log_prefix;
+    const char *lock_name;
+    const char *tmp_prefix;
+    double lib_ms;
+} BsMetalArchiveOpts;
+
+// SHA-256 of tag, raw metadata, device.name, optional device.architecture.name (macOS 14+),
+// kern.osversion, and full MSL source UTF-8.
+BsMetalDigest bs_metal_source_digest(id<MTLDevice> device,
+                                     const char *tag, size_t tag_len,
+                                     const void *meta, size_t meta_len,
+                                     bool include_arch,
+                                     NSString *source);
+
+// SHA-256 key for a general compute library, mixing device identity/architecture, OS build,
+// MTLCompileOptions, and full MSL source UTF-8.
+BsMetalDigest bs_metal_library_digest(id<MTLDevice> device,
+                                      MTLCompileOptions *options,
+                                      NSString *source);
+
+// Returns `<cache_dir>/compute-<kind>-<hash>.metallib`, or nil when BLOODSHOT_NO_CACHE is set
+// or no cache directory can be resolved.
+NSURL *bs_metal_archive_url(const char *kind, BsMetalDigest digest,
+                            NSString *const *names, size_t count);
+
+// Builds `descs.count` compute pipelines into `out`, backed by one optional MTLBinaryArchive at
+// `url` (nil = uncached). Uses cross-process flock, atomic 0600 temp+rename, and fails open on
+// unwritable cache directories or corrupt/stale archives. Clears `out` on failure.
+bool bs_metal_archive_build(id<MTLDevice> device,
+                            NSArray<MTLComputePipelineDescriptor *> *descs,
+                            NSURL *url,
+                            const BsMetalArchiveOpts *opts,
+                            id<MTLComputePipelineState> __strong *out,
+                            NSError **err);
+
+// Builds `count` named entry points of `lib` (keyed by `digest`) into `out` through one shared
+// `compute-<kind>-*.metallib` archive.
+bool bs_metal_archive_library_pipelines(id<MTLLibrary> lib,
+                                        BsMetalDigest digest,
+                                        const char *kind,
+                                        NSString *const *names,
+                                        size_t count,
+                                        double lib_ms,
+                                        id<MTLComputePipelineState> __strong *out,
+                                        char *err_buf, size_t err_cap);
+
+// Compiles `count` named entry points of MSL `source` (sharing the in-process MTLLibrary LRU cache)
+// into `out`, backed by one `compute-<kind>-*.metallib` binary archive.
+bool bs_metal_compile_pipelines(NSString *source,
+                                const char *kind,
+                                NSString *const *names,
+                                size_t count,
+                                id<MTLComputePipelineState> __strong *out,
+                                char *err_buf, size_t err_cap);
+
 // A compute or blit encoder on `cb`, or nil with "failed creating the `what` ... encoder" in
 // `err_buf`. Metal hands back nil for a command buffer it cannot encode into, and messaging nil
 // is a silent no-op, so every pass takes its encoders from here and fails loudly instead of
 // dropping itself. `bloodshot_gpu_fail_next_encoders` makes the next n calls fail (tests).
 id<MTLComputeCommandEncoder> bs_metal_compute(id<MTLCommandBuffer> cb, const char *what, char *err_buf, size_t err_cap);
 id<MTLBlitCommandEncoder> bs_metal_blit(id<MTLCommandBuffer> cb, const char *what, char *err_buf, size_t err_cap);
+id<MTLAccelerationStructureCommandEncoder> bs_metal_accel(id<MTLCommandBuffer> cb, const char *what, char *err_buf, size_t err_cap);
+bool bs_metal_fault_pending(void);
 
 // Dispatches `w x h` threads in 16 x 16 groups and ends `ce`. False, with nothing encoded, when
 // `ce` is nil.
 bool bs_metal_dispatch(id<MTLComputeCommandEncoder> ce, NSUInteger w, NSUInteger h);
-// Commits `cb` and waits for it. Returns false with "`what`: reason" in `err_buf` if it failed.
+// Waits for an already-committed `cb` (never blocking on an uncommitted buffer) and returns true
+// only when it finished with MTLCommandBufferStatusCompleted and a nil error.
+bool bs_metal_wait(id<MTLCommandBuffer> cb, const char *what, char *err_buf, size_t err_cap);
+// Commits `cb` and waits via `bs_metal_wait`. Returns false with "`what` (status=...): reason" on failure.
 bool bs_metal_finish(id<MTLCommandBuffer> cb, const char *what, char *err_buf, size_t err_cap);
 
 // A private-storage texture on the shared device, for intermediates the CPU never touches.

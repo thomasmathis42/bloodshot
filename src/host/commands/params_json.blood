@@ -21,7 +21,10 @@ pub struct Vec3Param {
 }
 
 priv fn param_vec3_json(v: V3) -> str {
-    "[${std.json.encode(v.x.to_f64())},${std.json.encode(v.y.to_f64())},${std.json.encode(v.z.to_f64())}]"
+    let x = if v.x == 0.0f32 { 0.0f64 } else { v.x.to_f64() }
+    let y = if v.y == 0.0f32 { 0.0f64 } else { v.y.to_f64() }
+    let z = if v.z == 0.0f32 { 0.0f64 } else { v.z.to_f64() }
+    "[${std.json.encode(x)},${std.json.encode(y)},${std.json.encode(z)}]"
 }
 
 priv fn parse_vec3_component(part: str, min: f32, max: f32) -> Option<f32> {
@@ -221,6 +224,14 @@ pub fn FilmParams.apply_cli_overrides(mut p: FilmParams) needs { std.sys.Env, st
         fail err(ErrorKind.Cli, "apply_cli_overrides must be called before binding film parameters")
     }
     if p.cli_overrides_applied { return }
+    if p.opts.trace_detail.is_none() {
+        p.opts.trace_detail = match std.sys.Env.var("BLOODSHOT_TRACE_DETAIL") ?? "" {
+            "" => .None
+            "1" => .Some(1)
+            "2" => .Some(2)
+            _ => fail err(ErrorKind.Cli, "BLOODSHOT_TRACE_DETAIL must be 1 or 2")
+        }
+    }
     if p.opts.temporal_merge.is_none() {
         let raw = std.sys.Env.var("BLOODSHOT_TEMPORAL_MERGE") ?? ""
         if raw.len() > 0 {
@@ -231,6 +242,9 @@ pub fn FilmParams.apply_cli_overrides(mut p: FilmParams) needs { std.sys.Env, st
                 _ => fail err(ErrorKind.Cli, "BLOODSHOT_TEMPORAL_MERGE must be 0, 1 or 2")
             }
         }
+    }
+    if p.opts.resume {
+        p.resume_env = collect_resume_env_json()
     }
     apply_params_json_flag(mut p)?
     p.load_env()?
@@ -272,6 +286,155 @@ pub fn FilmParams.domain_digest(p: FilmParams, domain: ParamDomain) -> str {
         }
     }
     std.enc.hex_32(std.crypto.sha256(buf.view_of()))
+}
+
+priv fn push_unique_str(mut items: Vec<str>, value: str) {
+    for existing in items {
+        if existing == value { return }
+    }
+    items.push(value.clone())
+}
+
+/// Canonical sorted JSON object of every bound parameter's resolved typed value
+/// (e.g. `{"glaze":0.215,"key_x":4.0}`, or `"{}"` when a film declares no controls).
+/// Normalizes `-0.0` to `0.0` so signed-zero spellings resume identically.
+priv fn format_resolved_params_json(bound: [BoundParam]) -> str {
+    let names: Vec<str> = []
+    for b in bound { names.push(b.name.clone()) }
+    names.sort()
+    let out: str = "{"
+    for i in 0..names.len() {
+        if i > 0 { out.push(",") }
+        let name = names[i].clone()
+        for b in bound {
+            if b.name == name {
+                let val = if b.value == "-0.0" { "0.0" } else { b.value.clone() }
+                out.push("${std.json.encode(b.name)}:$val")
+                break
+            }
+        }
+    }
+    out.push("}")
+    out
+}
+
+priv fn lookup_json_field(keys: buf<str>, values: buf<std.json.Value>, want: str) -> Option<str> {
+    let found: Option<str> = .None
+    for i in 0..keys.len() {
+        if keys.get(i) == want {
+            found = .Some(values.get(i).encode())
+        }
+    }
+    found
+}
+
+priv fn canonicalize_json_object(json_text: str) -> str fails { Error } {
+    let root = try { std.json.decode<std.json.Value>(json_text)? } catch {
+        std.json.Bad { at, expected, .. } =>
+            fail err(ErrorKind.Cli, "invalid params JSON at byte $at (expected $expected)")
+    }
+    let std.json.Value.Object { keys, values } = root else {
+        fail err(ErrorKind.Cli, "invalid params JSON: expected a top-level JSON object")
+    }
+    let names: Vec<str> = []
+    for i in 0..keys.len() { push_unique_str(mut names, keys.get(i)) }
+    names.sort()
+    let out: str = "{"
+    for i in 0..names.len() {
+        if i > 0 { out.push(",") }
+        let name = names[i].clone()
+        let encoded = lookup_json_field(keys, values, name) ?? "null"
+        out.push("${std.json.encode(name)}:$encoded")
+    }
+    out.push("}")
+    out
+}
+
+priv fn read_params_json_source(raw: str) -> str needs { std.sys.Fs } fails { Error } {
+    let trimmed = raw.trim()
+    if trimmed.len() == 0 {
+        fail err(ErrorKind.Cli, "--params-json requires a JSON file path or inline '{...}' object")
+    }
+    if trimmed.starts_with("{") { return trimmed.clone() }
+    try { std.sys.Fs.read_text(trimmed)? } catch {
+        std.sys.IoError { .. } => fail err(ErrorKind.Io, "cannot read params JSON '$trimmed'")
+        std.Malformed { .. } => fail err(ErrorKind.Cli, "params JSON '$trimmed' is not valid UTF-8")
+    }
+}
+
+/// Returns the canonical sorted JSON objects recorded in `ResumeStamp.params` and
+/// `ResumeStamp.env`. After `FilmParams.finish()`, `opts_cli.params_json` holds the fully
+/// resolved parameter object (plus an optional NUL-delimited renderer env snapshot from
+/// `apply_cli_overrides`) and `opts_cli.sets` is empty. Direct `run_scene_cli` callers that
+/// bypass `FilmParams.finish()` still have their raw `--params-json` content and `--set`
+/// edits canonicalized by key (preserving per-key edit order for repeated keys).
+priv fn resolve_resume_inputs(opts_cli: FilmCli) -> (str, str) needs { std.sys.Fs } fails { Error } {
+    if opts_cli.sets.is_empty() {
+        let .Some(raw) = opts_cli.params_json else { return ("{}", "{}") }
+        let (params_raw, env_raw) = split_resume_payload(raw)
+        let params = canonicalize_json_object(read_params_json_source(params_raw)?)?
+        let env = canonicalize_json_object(env_raw)?
+        return (params, env)
+    }
+    (resolve_resume_set_edits(opts_cli)?, "{}")
+}
+
+priv fn resolve_resume_set_edits(opts_cli: FilmCli) -> str needs { std.sys.Fs } fails { Error } {
+    let edits: Vec<str> = match opts_cli.params_json {
+        .Some(raw) => decode_json_sets(read_params_json_source(raw)?)?
+        .None => []
+    }
+    for raw in opts_cli.sets { edits.push(raw.clone()) }
+    let names: Vec<str> = []
+    for raw in edits {
+        let eq = raw.find("=") ?? raw.len()
+        if eq == 0 || eq == raw.len() {
+            fail err(ErrorKind.Cli, "invalid --set ${std.json.encode(raw)}: expected NAME=VALUE (see --params)")
+        }
+        push_unique_str(mut names, raw[0..eq].clone())
+    }
+    names.sort()
+    let out: str = "{"
+    for i in 0..names.len() {
+        if i > 0 { out.push(",") }
+        let name = names[i].clone()
+        let prefix = "$name="
+        let vals: Vec<str> = []
+        for raw in edits {
+            if raw.starts_with(prefix) { vals.push(raw[prefix.len()..raw.len()].clone()) }
+        }
+        let encoded = if vals.len() == 1 { std.json.encode(vals[0]) } else { std.json.encode(vals) }
+        out.push("${std.json.encode(name)}:$encoded")
+    }
+    out.push("}")
+    out
+}
+
+/// Concise diff entry for `describe_resume_mismatch` naming only changed JSON-object keys.
+priv fn describe_json_object_mismatch(label: str, existing: str, expected: str) -> str {
+    if existing.is_empty() { return "$label missing != $expected" }
+    let old_val: Option<std.json.Value> = try { .Some(std.json.decode<std.json.Value>(existing)?) } catch {
+        std.json.Bad { .. } => .None
+    }
+    let new_val: Option<std.json.Value> = try { .Some(std.json.decode<std.json.Value>(expected)?) } catch {
+        std.json.Bad { .. } => .None
+    }
+    if old_val is .Some(ov) && new_val is .Some(nv)
+        && ov is std.json.Value.Object { keys: ok, values: ovs }
+        && nv is std.json.Value.Object { keys: nk, values: nvs } {
+        let names: Vec<str> = []
+        for i in 0..ok.len() { push_unique_str(mut names, ok.get(i)) }
+        for i in 0..nk.len() { push_unique_str(mut names, nk.get(i)) }
+        names.sort()
+        let changed: Vec<str> = []
+        for name in names {
+            let a = lookup_json_field(ok, ovs, name) ?? "<unset>"
+            let b = lookup_json_field(nk, nvs, name) ?? "<unset>"
+            if a != b { changed.push("$name: $a != $b") }
+        }
+        if !changed.is_empty() { return "$label [${std.text.join(changed, ", ")}]" }
+    }
+    "$label $existing != $expected"
 }
 
 test "bloodshot.params_json: vec3 parses comma and bracket forms and rejects bad input" {

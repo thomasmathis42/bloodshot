@@ -143,12 +143,12 @@ priv fn assert_surfaces_bit_eq(a: LiquidSurface, b: LiquidSurface) {
         assert a.mesh.indices[i] == b.mesh.indices[i]
     }
     for i in 0..a.droplets.len() {
-        assert a.droplets[i].pos.x.to_bits() == b.droplets[i].pos.x.to_bits()
-        assert a.droplets[i].pos.y.to_bits() == b.droplets[i].pos.y.to_bits()
-        assert a.droplets[i].pos.z.to_bits() == b.droplets[i].pos.z.to_bits()
-        assert a.droplets[i].vel.x.to_bits() == b.droplets[i].vel.x.to_bits()
-        assert a.droplets[i].vel.y.to_bits() == b.droplets[i].vel.y.to_bits()
-        assert a.droplets[i].vel.z.to_bits() == b.droplets[i].vel.z.to_bits()
+        assert a.droplets[i].position.x.to_bits() == b.droplets[i].position.x.to_bits()
+        assert a.droplets[i].position.y.to_bits() == b.droplets[i].position.y.to_bits()
+        assert a.droplets[i].position.z.to_bits() == b.droplets[i].position.z.to_bits()
+        assert a.droplets[i].velocity.x.to_bits() == b.droplets[i].velocity.x.to_bits()
+        assert a.droplets[i].velocity.y.to_bits() == b.droplets[i].velocity.y.to_bits()
+        assert a.droplets[i].velocity.z.to_bits() == b.droplets[i].velocity.z.to_bits()
         assert a.droplets[i].radius.to_bits() == b.droplets[i].radius.to_bits()
     }
 }
@@ -160,7 +160,7 @@ priv fn build_flat_sheet(center: V3, spacing: f32, side: u64, vel: V3) -> Vec<Li
         for ix in 0..side {
             let x = center.x + ix.to_f32() * spacing - half
             let z = center.z + iz.to_f32() * spacing - half
-            out.push(LiquidParticle { pos: v3(x, center.y, z), vel, radius: 0.6 * spacing })
+            out.push(LiquidParticle { position: v3(x, center.y, z), velocity: vel, radius: 0.6 * spacing })
         }
     }
     out
@@ -227,7 +227,7 @@ test "bloodshot.surface_aniso: thin curved ribbon stays connected under Anisotro
         let y = 0.012 * std.f32.sin(ix.to_f32() * 0.25)
         for iz in 0..3 {
             let z = (iz.to_f32() - 1.0) * d
-            pts.push(LiquidParticle { pos: v3(x, y, z), radius: 0.006 })
+            pts.push(LiquidParticle { position: v3(x, y, z), radius: 0.006 })
         }
     }
     let opts = LiquidSurfaceOptions {
@@ -249,8 +249,8 @@ test "bloodshot.surface_aniso: thin curved ribbon stays connected under Anisotro
 
 test "bloodshot.surface_aniso: isolated droplet routes to droplets and SphereCloud3D with 0 tris" {
     let lone = LiquidParticle {
-        pos: v3(500.0, -120.0, 42.0),
-        vel: v3(3.0, -9.8, 0.5),
+        position: v3(500.0, -120.0, 42.0),
+        velocity: v3(3.0, -9.8, 0.5),
         radius: 0.004,
     }
     let opts = LiquidSurfaceOptions {
@@ -266,8 +266,8 @@ test "bloodshot.surface_aniso: isolated droplet routes to droplets and SphereClo
     assert surf.stats.active_bricks == 0 && surf.stats.tris == 0
     assert surf.droplets.len() == 1
     let d = surf.droplets[0]
-    assert d.pos.x == 500.0 && d.pos.y == -120.0 && d.pos.z == 42.0
-    assert d.vel.x == 3.0 && d.vel.y == -9.8 && d.vel.z == 0.5
+    assert d.position.x == 500.0 && d.position.y == -120.0 && d.position.z == 42.0
+    assert d.velocity.x == 3.0 && d.velocity.y == -9.8 && d.velocity.z == 0.5
     assert std.f32.abs(d.radius - 0.006) < 1.0e-6
     let cloud = surf.to_sphere_cloud()
     assert cloud.data.len() == 4
@@ -280,7 +280,7 @@ test "bloodshot.surface_aniso: isolated droplet routes to droplets and SphereClo
         for iy in 0..4 {
             for ix in 0..4 {
                 pts.push(LiquidParticle {
-                    pos: v3(ix.to_f32() * 0.01, iy.to_f32() * 0.01, iz.to_f32() * 0.01),
+                    position: v3(ix.to_f32() * 0.01, iy.to_f32() * 0.01, iz.to_f32() * 0.01),
                     radius: 0.007,
                 })
             }
@@ -293,7 +293,81 @@ test "bloodshot.surface_aniso: isolated droplet routes to droplets and SphereClo
     })?
     assert mixed.mesh.indices.len() > 0
     assert mixed.droplets.len() == 1
-    assert mixed.droplets[0].pos.x == 500.0
+    assert mixed.droplets[0].position.x == 500.0
+}
+
+test "bloodshot.surface_aniso: to_sphere_cloud_shutter preserves velocity and sanitizes invalid inputs" {
+    let p0 = LiquidParticle {
+        position: v3(1.0, 2.0, -3.0),
+        velocity: v3(3.0, -9.8, 0.5),
+        radius: 0.004,
+    }
+    let p1 = LiquidParticle {
+        position: v3(10.0, -4.0, 5.0),
+        velocity: v3(-2.4, 0.0, 12.0),
+        radius: 0.002,
+    }
+    let surf = surface_liquid([p0, p1], LiquidSurfaceOptions {
+        voxel_size: 0.005,
+        smooth_radius: 0.02,
+        isolated_neighbors: 6u32,
+    })?
+    assert surf.droplets.len() == 2
+
+    let shutter: f32 = 1.0 / 48.0
+    let blurred = surf.to_sphere_cloud_shutter(shutter)
+    assert blurred.data.len() == 8
+    assert blurred.ext.len() == 16
+    let expected0 = p0.velocity.mul(shutter)
+    let expected1 = p1.velocity.mul(shutter)
+    assert std.f32.from_bits(blurred.ext[0]).to_bits() == expected0.x.to_bits()
+    assert std.f32.from_bits(blurred.ext[1]).to_bits() == expected0.y.to_bits()
+    assert std.f32.from_bits(blurred.ext[2]).to_bits() == expected0.z.to_bits()
+    assert std.f32.from_bits(blurred.ext[3]) == 1.0
+    assert blurred.ext[7] == 0xFFFF_FFFFu32
+    assert std.f32.from_bits(blurred.ext[8]).to_bits() == expected1.x.to_bits()
+    assert std.f32.from_bits(blurred.ext[9]).to_bits() == expected1.y.to_bits()
+    assert std.f32.from_bits(blurred.ext[10]).to_bits() == expected1.z.to_bits()
+
+    // Zero, negative, and non-finite shutter durations match to_sphere_cloud() with empty ext.
+    let static_cloud = surf.to_sphere_cloud()
+    let bad_shutters: [f32; 5] = [0.0, -0.02, std.f32.NAN, std.f32.INFINITY, -std.f32.INFINITY]
+    for sh in bad_shutters {
+        let c = surf.to_sphere_cloud_shutter(sh)
+        assert c.ext.is_empty()
+        assert c.data.len() == static_cloud.data.len()
+        for i in 0..c.data.len() {
+            assert c.data[i].to_bits() == static_cloud.data[i].to_bits()
+        }
+    }
+
+    // Non-finite droplet velocities are zeroed rather than dropping valid droplets or leaking NaN/Inf.
+    surf.droplets.push(LiquidDroplet {
+        position: v3(20.0, 0.0, 0.0),
+        velocity: v3(std.f32.NAN, 1.0, 2.0),
+        radius: 0.003,
+    })
+    surf.droplets.push(LiquidDroplet {
+        position: v3(30.0, 0.0, 0.0),
+        velocity: v3(0.0, std.f32.INFINITY, -std.f32.INFINITY),
+        radius: 0.003,
+    })
+    let sanitized = surf.to_sphere_cloud_shutter(shutter)
+    assert sanitized.data.len() == 16
+    assert sanitized.ext.len() == 32
+    assert sanitized.ext[16] == 0u32 && sanitized.ext[17] == 0u32 && sanitized.ext[18] == 0u32
+    assert sanitized.ext[24] == 0u32 && sanitized.ext[25] == 0u32 && sanitized.ext[26] == 0u32
+
+    // Overflowing finite velocity * shutter_s is also zeroed cleanly.
+    surf.droplets.clear()
+    surf.droplets.push(LiquidDroplet {
+        position: v3(0.0, 0.0, 0.0),
+        velocity: v3(std.f32.MAX, 0.0, 0.0),
+        radius: 0.003,
+    })
+    let overflowed = surf.to_sphere_cloud_shutter(2.0)
+    assert overflowed.data.len() == 4
+    assert overflowed.ext.is_empty()
 }
 
 test "bloodshot.surface_aniso: ZhuBridson draft mode is closed, outward-CCW, and sparse" {
@@ -305,8 +379,8 @@ test "bloodshot.surface_aniso: ZhuBridson draft mode is closed, outward-CCW, and
             for iy in 0..3 {
                 for ix in 0..3 {
                     pts.push(LiquidParticle {
-                        pos: v3(ox + ix.to_f32() * 0.01, iy.to_f32() * 0.01, iz.to_f32() * 0.01),
-                        vel: v3(0.0, 2.5, -1.0),
+                        position: v3(ox + ix.to_f32() * 0.01, iy.to_f32() * 0.01, iz.to_f32() * 0.01),
+                        velocity: v3(0.0, 2.5, -1.0),
                         radius: 0.01,
                     })
                 }
@@ -333,7 +407,7 @@ test "bloodshot.surface_aniso: Taubin smoothing preserves volume over 10 iterati
         for iy in 0..4 {
             for ix in 0..4 {
                 pts.push(LiquidParticle {
-                    pos: v3(ix.to_f32() * 0.01, iy.to_f32() * 0.01, iz.to_f32() * 0.01),
+                    position: v3(ix.to_f32() * 0.01, iy.to_f32() * 0.01, iz.to_f32() * 0.01),
                     radius: 0.009,
                 })
             }
@@ -440,7 +514,7 @@ test "bloodshot.surface_aniso: Jacobi 3x3 handles isotropic, planar, collinear, 
 
 test "bloodshot.surface_aniso: serial repeat and surface_liquid_par are bit-identical" {
     let pts = build_flat_sheet(v3(-3.0, 4.0, 7.0), 0.01, 10, v3(0.5, -1.0, 0.25))
-    pts.push(LiquidParticle { pos: v3(99.0, 0.0, 0.0), vel: v3(1.0, 2.0, 3.0), radius: 0.005 })
+    pts.push(LiquidParticle { position: v3(99.0, 0.0, 0.0), velocity: v3(1.0, 2.0, 3.0), radius: 0.005 })
     let opts = LiquidSurfaceOptions {
         voxel_size: 0.006,
         smooth_radius: 0.025,

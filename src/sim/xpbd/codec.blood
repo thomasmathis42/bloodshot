@@ -2,7 +2,9 @@
 /// designed to plug straight into `SimCache.write_frame` / `SimCache.read_frame`.
 namespace bloodshot
 
-priv const XPBD_STATE_VERSION: u32 = 1u32
+priv const XPBD_STATE_MIN_VERSION: u32 = 1u32
+priv const XPBD_STATE_BASE_VERSION: u32 = 3u32
+priv const XPBD_STATE_VERSION: u32 = 4u32
 priv const XPBD_STATE_MAX_ITEMS: u64 = 16_000_000
 
 @derive(Copy)
@@ -103,11 +105,15 @@ priv fn encode_quat_le(mut b: std.bytes.Bytes, q: RigidQuat) {
 /// Encode the complete deterministic simulation state to a versioned binary
 /// payload suitable for `SimCache.write_frame`.
 pub fn XpbdWorld.encode_state(w: XpbdWorld) -> Vec<u8> {
-    let est = 192 + w.particles.len() * 64 + w.tris.len() * 17 +
-              w.dists.len() * 21 + w.bends.len() * 33 + w.tets.len() * 64
+    let has_plastic = !w.tet_plastic.is_empty()
+    let ver = if has_plastic { XPBD_STATE_VERSION } else { XPBD_STATE_BASE_VERSION }
+    let est = 204 + w.particles.len() * 64 + w.tris.len() * 17 +
+              w.dists.len() * 25 + w.bends.len() * 41 + w.tets.len() * 64 +
+              w.tear_records.len() * 19 +
+              (if has_plastic { 8 + w.tet_plastic.len() * 45 } else { 0 })
     let b = std.bytes.Bytes.with_capacity(est)
     b.push_bytes(b"BSXPBD01")
-    b.push_u32_le(XPBD_STATE_VERSION)
+    b.push_u32_le(ver)
 
     // Config, wind, clock, tear count.
     encode_v3_le(mut b, w.cfg.gravity)
@@ -170,6 +176,7 @@ pub fn XpbdWorld.encode_state(w: XpbdWorld) -> Vec<u8> {
         b.push_u32_le(d.a); b.push_u32_le(d.b)
         encode_f32_le(mut b, d.rest_len)
         encode_f32_le(mut b, d.compliance)
+        encode_f32_le(mut b, d.damping)
         encode_f32_le(mut b, d.tear_strain)
         encode_bool_u8(mut b, d.active)
     }
@@ -180,6 +187,8 @@ pub fn XpbdWorld.encode_state(w: XpbdWorld) -> Vec<u8> {
         b.push_u32_le(c.a); b.push_u32_le(c.b); b.push_u32_le(c.c); b.push_u32_le(c.d)
         encode_f32_le(mut b, c.rest_angle)
         encode_f32_le(mut b, c.compliance)
+        encode_f32_le(mut b, c.damping)
+        encode_f32_le(mut b, c.hysteresis)
         encode_f32_le(mut b, c.yield_rad)
         encode_f32_le(mut b, c.creep)
         encode_bool_u8(mut b, c.active)
@@ -248,13 +257,40 @@ pub fn XpbdWorld.encode_state(w: XpbdWorld) -> Vec<u8> {
                 b.push_byte(4u8); encode_v3_le(mut b, normal); encode_f32_le(mut b, offset)
             }
         }
-        encode_v3_le(mut b, c.pos)
-        encode_quat_le(mut b, c.rot)
+        encode_v3_le(mut b, c.position)
+        encode_quat_le(mut b, c.rotation)
         encode_v3_le(mut b, c.linear_vel)
         encode_v3_le(mut b, c.angular_vel)
         encode_f32_le(mut b, c.friction)
         encode_f32_le(mut b, c.static_friction)
         encode_f32_le(mut b, c.restitution)
+    }
+
+    b.push_u32_le(w.step_count)
+    b.push_u64_le(w.tear_records.len())
+    for i in 0..w.tear_records.len() {
+        let tr = w.tear_records[i]
+        b.push_u32_le(tr.tri)
+        b.push_u32_le(tr.opp_tri)
+        b.push_byte(tr.slot)
+        b.push_byte(tr.opp_slot)
+        encode_bool_u8(mut b, tr.opp_rev)
+        b.push_u32_le(tr.birth_step)
+        encode_f32_le(mut b, tr.birth_s)
+    }
+
+    if has_plastic {
+        b.push_u64_le(w.tet_plastic.len())
+        for i in 0..w.tet_plastic.len() {
+            let tp = w.tet_plastic[i]
+            b.push_u32_le(tp.tet)
+            encode_f32_le(mut b, tp.yield_strain)
+            encode_f32_le(mut b, tp.creep)
+            encode_f32_le(mut b, tp.max_strain)
+            encode_f32_le(mut b, tp.accumulated)
+            b.push_byte(tp.edge_mask)
+            for k in 0..6 { b.push_u32_le(tp.edges[k]) }
+        }
     }
 
     std.bytes.Bytes.into_vec(move b)
@@ -267,7 +303,8 @@ pub fn XpbdWorld.decode_state(data: [u8]) -> XpbdWorld fails { Error } {
         fail err(ErrorKind.Io, "xpbd decode: bad magic header")
     }
     let r = XpbdReader { off: 8 }
-    if r.read_u32(data)? != XPBD_STATE_VERSION {
+    let ver = r.read_u32(data)?
+    if ver < XPBD_STATE_MIN_VERSION || ver > XPBD_STATE_VERSION {
         fail err(ErrorKind.Io, "xpbd decode: unsupported state version")
     }
 
@@ -349,8 +386,11 @@ pub fn XpbdWorld.decode_state(data: [u8]) -> XpbdWorld fails { Error } {
         if a.to_u64() >= np || b.to_u64() >= np {
             fail err(ErrorKind.Io, "xpbd decode: distance index out of range")
         }
+        let rest_len = r.read_f32(data)?
+        let compliance = r.read_f32(data)?
+        let damping = if ver >= 3u32 { r.read_f32(data)? } else { 0.0 }
         w.dists.push(XpbdDist {
-            a, b, rest_len: r.read_f32(data)?, compliance: r.read_f32(data)?,
+            a, b, rest_len, compliance, damping,
             tear_strain: r.read_f32(data)?, active: r.read_bool(data)?,
         })
     }
@@ -361,8 +401,12 @@ pub fn XpbdWorld.decode_state(data: [u8]) -> XpbdWorld fails { Error } {
         if a.to_u64() >= np || b.to_u64() >= np || c.to_u64() >= np || d.to_u64() >= np {
             fail err(ErrorKind.Io, "xpbd decode: bend index out of range")
         }
+        let rest_angle = r.read_f32(data)?
+        let compliance = r.read_f32(data)?
+        let damping = if ver >= 3u32 { r.read_f32(data)? } else { 0.0 }
+        let hysteresis = if ver >= 3u32 { r.read_f32(data)? } else { 0.0 }
         w.bends.push(XpbdBend {
-            a, b, c, d, rest_angle: r.read_f32(data)?, compliance: r.read_f32(data)?,
+            a, b, c, d, rest_angle, compliance, damping, hysteresis,
             yield_rad: r.read_f32(data)?, creep: r.read_f32(data)?, active: r.read_bool(data)?,
         })
     }
@@ -433,18 +477,69 @@ pub fn XpbdWorld.decode_state(data: [u8]) -> XpbdWorld fails { Error } {
             4u8 => XpbdShape.Plane { normal: r.read_v3(data)?, offset: r.read_f32(data)? }
             _ => fail err(ErrorKind.Io, "xpbd decode: invalid collider shape")
         }
-        w.colliders.push(XpbdCollider {
+        let col = XpbdCollider {
             id, shape,
-            pos: r.read_v3(data)?, rot: r.read_quat(data)?,
+            position: r.read_v3(data)?, rotation: r.read_quat(data)?,
             linear_vel: r.read_v3(data)?, angular_vel: r.read_v3(data)?,
             friction: r.read_f32(data)?, static_friction: r.read_f32(data)?,
             restitution: r.read_f32(data)?,
-        })
+        }
+        w.prev_colliders.push(clone_xpbd_collider(col))
+        w.target_colliders.push(clone_xpbd_collider(col))
+        w.colliders.push(move col)
+    }
+
+    if ver >= 2u32 {
+        w.step_count = r.read_u32(data)?
+        let ntear = r.read_count(data)?
+        for _ in 0..ntear {
+            let tri = r.read_u32(data)?
+            let opp_tri = r.read_u32(data)?
+            let slot = r.read_u8(data)?
+            let opp_slot = r.read_u8(data)?
+            let opp_rev = r.read_bool(data)?
+            let birth_step = r.read_u32(data)?
+            let birth_s = r.read_f32(data)?
+            if tri.to_u64() >= ntr || opp_tri.to_u64() >= ntr || slot >= 3u8 || opp_slot >= 3u8 {
+                fail err(ErrorKind.Io, "xpbd decode: tear record index out of range")
+            }
+            w.tear_records.push(XpbdTearRecord {
+                tri, opp_tri, slot, opp_slot, opp_rev, birth_step, birth_s,
+            })
+            let _ = w.tear_seen.insert(tear_half_edge_key(tri, slot))
+        }
+    }
+
+    if ver >= 4u32 {
+        let ntp = r.read_count(data)?
+        for _ in 0..ntp {
+            let tet = r.read_u32(data)?
+            let yield_strain = r.read_f32(data)?
+            let creep = r.read_f32(data)?
+            let max_strain = r.read_f32(data)?
+            let accumulated = r.read_f32(data)?
+            let edge_mask = r.read_u8(data)?
+            if tet.to_u64() >= ntet || edge_mask >= 64u8 {
+                fail err(ErrorKind.Io, "xpbd decode: tet plasticity record out of range")
+            }
+            let edges: [u32; 6] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+            for k in 0..6 {
+                let ei = r.read_u32(data)?
+                if (edge_mask & TET_EDGE_BITS[k]) != 0u8 && ei.to_u64() >= nd {
+                    fail err(ErrorKind.Io, "xpbd decode: tet plasticity edge out of range")
+                }
+                edges[k] = ei
+            }
+            w.tet_plastic.push(XpbdTetPlastic {
+                tet, yield_strain, creep, max_strain, accumulated, edges, edge_mask,
+            })
+        }
     }
 
     if r.off != data.len() {
         fail err(ErrorKind.Io, "xpbd decode: trailing bytes in state buffer")
     }
     w.topo_dirty = true
+    w.lra_dirty = true
     w
 }

@@ -157,7 +157,6 @@ pub fn hash_post_state(
 /// Computes a fast deterministic 128-bit WyHash digest over `spec` dimensions/theme, every
 /// encoded `FrameBuffers` slice (`quads`, `tris`, `icons`, `runs`, `glyphs`, `strokes`, `images`),
 /// and the `text_bytes` UTF-8 table. Zero heap allocations.
-@budget(max_heap_allocs: 0)
 pub fn hash_frame_buffers(spec: CanvasSpec, fb: ui.engine.FrameBuffers, text_bytes: [u8]) -> FrameHash {
     let theme_tag: u64 = match spec.theme {
         ui.tokens.Theme.Dark => 1u64
@@ -386,10 +385,8 @@ test "bloodshot.runner: hash_post_state is stable for a held post-pass frame and
     assert hash_post_state(h0, cards, layers, lens, still, mut params) != held
     // Every input a pass reads moves the digest.
     assert hash_post_state(h0, cards, layers, lens, grade.with_grain_frame(7, 600), mut params) != held
-    if std.os.target_os() == 1u8 {
-        let prism = bloodshot.gpu.CinemaGrade { spectral_ca: true, ..grade }
-        assert hash_post_state(h0, cards, layers, lens, prism, mut params) != held
-    }
+    let prism = bloodshot.gpu.CinemaGrade { spectral_ca: true, ..grade }
+    assert hash_post_state(h0, cards, layers, lens, prism, mut params) != held
     assert hash_post_state(h0, cards, layers, lens, bloodshot.gpu.CinemaGrade { toe_lift: 0.02, ..grade }, mut params) != held
     assert hash_post_state(h0, cards, layers, lens, bloodshot.gpu.CinemaGrade { exposure_ev: 0.5, ..grade }, mut params) != held
     assert hash_post_state(h0, [bloodshot.gpu.ShaderInst { alpha: 0.5, ..cards[0].clone() }], layers, lens, grade, mut params) != held

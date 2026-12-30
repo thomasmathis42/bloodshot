@@ -66,6 +66,14 @@ Unsupported UI passes still use CPU readback.
 Use `review` for frame inspection. See [parallel export](../README.md#parallel-export)
 for the optional encoder.
 
+## 3D path tracing on Linux and Windows
+
+`BLOODSHOT_TRACE` selects the tracer independently of the encoder.
+The default `auto` tries direct Vulkan, hardware wgpu, then CPU.
+Choose `vulkan`, `wgpu` or `cpu` to require a specific path.
+Direct tracing requires Vulkan 1.2 with ray queries and acceleration structures.
+Set `BLOODSHOT_GPU_INFO=1` to see fallback reasons and cache use.
+
 ## Standalone CLI (macOS arm64 and Linux x86_64)
 
 Build with [package-cli.sh](../scripts/package-cli.sh). Use `macos-arm64`

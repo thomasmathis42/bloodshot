@@ -1,57 +1,15 @@
-// Included once from pathtrace_plume_mac.m (matching pathtrace_strips.h).
-// Stateless plume emitter, stream-sweep, domain/budget, and light-packing helpers.
+// Included once from pathtrace_plume_distill_mac.m (matching pathtrace_strips.h).
+// Stateless plume emitter, domain/budget, and light-packing helpers.
 #pragma once
-#import "plume_internal.h"
+#import "pathtrace_plume_slots.h"
 #include <math.h>
 #include <string.h>
-
-// Evaluate each trajectory once per solver step. A head is swept between
-// two times, not stamped at the end: even a thin, fast tail stays joined.
-// The recipe is never mutated in the checkpoint key or between seeks.
-static simd_float3 stream_point(BsFireJet q,float t) {
-    float x=t*(1.79f-.79f*t);
-    return x*q.reach.xyz+(4*x*(1-x))*q.bow.xyz;
-}
-
-static void sweep_streams(BsFireBox *step,const BsFireJet *jets) {
-    float end=step->clock.x,dt=step->grid.w;
-    int active=0;
-    float limit=0;
-    for (int i=0;i<(int)step->streams.x;++i) {
-        BsFireJet q=jets[i];
-        float lo=fmaxf(q.shape.y,end-dt),hi=fminf(q.shape.z,end);
-        if (hi<=lo) continue;
-        float span=q.shape.z-q.shape.y;
-        float a=(lo-q.shape.y)/span,b=(hi-q.shape.y)/span;
-        simd_float3 first=stream_point(q,a),last=stream_point(q,b);
-        float t=(a+b)*.5f;
-        float radius=q.shape.x*(.419f+t*(1.089f-.508f*t));
-        // A short wick vents at the base and narrows towards the tip.
-        // Shape only the injected segment; all previous gas is advected.
-        if (q.reach.w>0) {
-            float wick=q.shape.x*(1.f-.938f*t*(1.45f-.45f*t));
-            radius+=q.reach.w*(wick-radius);
-        }
-        float tail=fmaxf(0.f,fminf(1.f,(1-t)*3.1f));
-        float gain=q.shape.w*tail*((hi-lo)/dt);
-        simd_float3 velocity=(last-first)/fmaxf(.00001f,hi-lo);
-        float speed=simd_length(velocity);
-        step->jets[active++]=(BsFireJet){
-            simd_make_float4(first,radius),simd_make_float4(last,gain),
-            simd_make_float4(velocity/fmaxf(.001f,speed),speed)
-        };
-        limit=fmaxf(limit,fmaxf(simd_length(first),simd_length(last))+radius*1.98f);
-    }
-    step->streams.y=active;
-    step->streams.z=limit*limit;
-}
 
 // A pitched trail can supply its own grid when the shot has unbounded
 // air. Mark the crop as thermal-only; shafts and transmittance still see
 // the original infinite medium. An authored air box takes precedence.
-static const float ventDrag=.216f;
 static void vent_domain_box(const BsObject *source,simd_float3 *outCenter,simd_float3 *outHalf) {
-    simd_float3 d=source->base.xyz*ventDrag;
+    simd_float3 d=source->base.xyz*bs_plume_vent_drag;
     float h=source->cone.x,r=source->medium.z;
     float side=.336f*h+9*r;
     float bottom=.58f*simd_length(d.xz)*source->finish.y+9*r;
@@ -67,6 +25,25 @@ static void vent_domain(float *c,const BsObject *source) {
         c[BS_CAM_AIR_BOX_HX+j]=half[j];
     }
     c[BS_CAM_AIR_BOX_ENABLED]=-1;
+}
+
+static bool resolve_plume_domain(const BsObject *source,const float *c,bool hasAirBox,
+                                 simd_float3 *outCenter,simd_float3 *outHalf,float *outFeather) {
+    if (source->aux_maps.w==1.f) {
+        *outCenter=source->aux_maps.xyz;
+        *outHalf=source->spec_tint.xyz;
+        *outFeather=source->spec_tint.w;
+        return true;
+    }
+    if (hasAirBox) {
+        *outCenter=simd_make_float3(c[BS_CAM_AIR_BOX_X],c[BS_CAM_AIR_BOX_Y],c[BS_CAM_AIR_BOX_Z]);
+        *outHalf=simd_make_float3(c[BS_CAM_AIR_BOX_HX],c[BS_CAM_AIR_BOX_HY],c[BS_CAM_AIR_BOX_HZ]);
+        *outFeather=(c[BS_CAM_AIR_BOX_ENABLED]>0.f) ? c[BS_CAM_AIR_BOX_FEATHER] : 0.f;
+        return false;
+    }
+    vent_domain_box(source,outCenter,outHalf);
+    *outFeather=0.f;
+    return false;
 }
 
 static float cells(float length,float scale) {
@@ -159,15 +136,26 @@ static bool add_exclude_box(BsAetherUni *u,const BsObject *o,char *err,size_t ca
 // Fine shutter texture alone costs 128 B per simulation cell. Budget both
 // states, scratch, maps, multigrid levels and possible seek checkpoints
 // before allocating any one of them. The longest edge rounds up to four.
-static bool dense_safe(const BsFireBox *box,unsigned flags,unsigned anchors,char *err,size_t cap) {
-    uint64_t count=(uint64_t)box->grid.x*(uint64_t)box->grid.y*(uint64_t)box->grid.z;
-    bool checkpoints=!(flags&BsPlumeCoupled) || simd_reduce_max(box->grid.xyz)<=176.f;
-    uint64_t bytes=count*((flags&BsPlumeFlowMap) || !checkpoints ? 576 : 420+anchors*48);
+static inline bool bs_plume_wants_ae36(unsigned sflags,unsigned rmode,bool coupled,float curlDetail) {
+    const unsigned need36=BsPlumeFlowMap|BsPlumeWorleyCauli|BsPlumeScaleInvariant;
+    return !coupled && !(sflags&BsPlumeImpact) && rmode==2u && (sflags&need36)==need36 && curlDetail>0.55f;
+}
+
+static uint64_t plume_vram_bytes(simd_float3 grid,unsigned flags,unsigned anchors,bool retainAe36) {
+    uint64_t count=(uint64_t)grid.x*(uint64_t)grid.y*(uint64_t)grid.z;
+    bool checkpoints=!(flags&BsPlumeCoupled) || simd_reduce_max(grid)<=176.f;
+    uint64_t perCell=((flags&BsPlumeFlowMap) || !checkpoints) ? 576u : (420u+anchors*48u);
     // Refined pair 128 B, shape + skin + receivers 40 B, majorants,
     // four directional orders, fluence and multigrid scratch.
-    if ((flags&BsPlumeImpact) && !(flags&(BsPlumeFlowMap|BsPlumeScaleInvariant))) bytes=count*304;
+    if ((flags&BsPlumeImpact) && !(flags&(BsPlumeFlowMap|BsPlumeScaleInvariant))) perCell=304u;
+    // Multi-plume ae36 retains up to four coarse RGBA16F rest maps (32 B/cell).
+    if (retainAe36) perCell+=32u;
+    return (count>UINT64_MAX/perCell) ? UINT64_MAX : count*perCell;
+}
+
+static bool dense_safe(uint64_t totalBytes,char *err,size_t cap) {
     uint64_t budget=bs_metal_device().recommendedMaxWorkingSetSize;
-    if (budget && bytes>budget*3/5) {
+    if (budget && totalBytes>budget*3/5) {
         bs_err_set(err,cap,"Scene3D dense plume exceeds the Metal working set; reduce grid resolution or tighten the air box");
         return false;
     }
@@ -186,8 +174,9 @@ static inline float bs_plume_em_scale(const BsObject *source,unsigned sflags,boo
 // key, collect moving solid OBBs, and rank the top 8 finite lights.
 static void collect_plume_key_and_lights(const BsTrace *frame,const BsObject *objects,
                                          BsFireBox *box,float age,float shutter,
-                                         BsMovingObbSet *moving,NSMutableData *key) {
+                                         BsMovingObbSet *moving,uint8_t lightIgnore[8],NSMutableData *key) {
     memset(moving,0,sizeof(*moving));
+    memset(lightIgnore,0,8);
     float ranked[8]={0};
     for (NSUInteger j=0;j<frame->count;++j) {
         const BsObject *o=objects+j;
@@ -229,18 +218,29 @@ static void collect_plume_key_and_lights(const BsTrace *frame,const BsObject *ob
             // A negative area identifies an ideal point and carries
             // its squared falloff radius instead of an aperture.
             bool point=o->finish.w==BS_DRAW_POINT_LIGHT,cone=point || o->finish.w==BS_DRAW_SPOT;
+            bool oneSided=o->finish.w==BS_DRAW_STUDIO_LIGHT && o->cone.x>0;
             BsFireLight src={
-                .center=simd_make_float4(o->origin.xyz,point ? -o->cone.z : o->nx.w),
-                .axis=simd_make_float4(o->z.xyz,cone ? o->cone.y : -1),
+                // Floor point-light softening2 to a normal float so 0, -0, or FTZ subnormals
+                // never negate to -0.0f and hit the center.w == 0 end-of-list sentinel.
+                .center=simd_make_float4(o->origin.xyz,point ? -fmaxf(o->cone.z,1e-12f) : o->nx.w),
+                // axis.w = -2 marks a one-sided studio panel (area > 0) within the 48-byte
+                // BsFireLight ABI, avoiding smoothstep(0, 0, mu) and point-light collisions.
+                .axis=simd_make_float4(o->z.xyz,cone ? o->cone.y : (oneSided ? -2.f : -1.f)),
                 .flux=simd_make_float4(o->emit.xyz*o->lamp.x,cone ? o->cone.x : -1)
             };
             simd_float3 cl=simd_clamp(o->origin.xyz,box->lo.xyz,box->lo.xyz+box->span.xyz);
             float ld2=simd_length_squared(o->origin.xyz-cl)+(point ? fmaxf(o->cone.z,0.01f) : 1.0f);
             float power=(point ? 1.0f : o->nx.w)*(0.2126f*src.flux.x+0.7152f*src.flux.y+0.0722f*src.flux.z)/ld2;
+            // Match lamp_ignore() in pathtrace_msl_common.metal.inc.
+            bool hasIgn=point || o->finish.w==BS_DRAW_SOFTBOX || o->finish.w==BS_DRAW_STUDIO_LIGHT ||
+                        o->finish.w==BS_DRAW_DIFFUSER || o->finish.w==BS_DRAW_SILK;
+            uint8_t ign=hasIgn ? (uint8_t)((uint32_t)o->cone.w & 255u) : 0u;
             for (int k=0;k<8 && power>0;++k) {
                 if (power<=ranked[k]) continue;
                 BsFireLight swap=box->lights[k];
                 box->lights[k]=src; src=swap;
+                uint8_t swapIgn=lightIgnore[k];
+                lightIgnore[k]=ign; ign=swapIgn;
                 float weaker=ranked[k];
                 ranked[k]=power; power=weaker;
             }
@@ -259,6 +259,7 @@ static void fill_aether_uni(BsAetherUni *u,const BsTrace *frame,const BsObject *
     float curlDetail=source->scatter.z, dropletUm=source->scatter.w;
     bool impact=(sflags & BsPlumeImpact)!=0;
     memset(u, 0, sizeof(*u));
+    u->ext = box->ext;
     u->mode = simd_make_float4((float)rmode, (float)sflags, (float)BsAetherMaxBounces, 1.0f);
     u->albedo = source->media;
     u->optics = simd_make_float4(dropletUm, curlDetail, fmaxf(source->cone.z, 1.0f), age);
@@ -337,6 +338,7 @@ static void fill_aether_uni(BsAetherUni *u,const BsTrace *frame,const BsObject *
         u->gndRad=simd_make_float4(zen,fields->gndRad.w);
     } else {
         u->pt0Flux.w = (box->sky.w > 1.0f) ? box->sky.w : 1.0f;
+        u->pt1Flux.w = source->surface.z;
         if (shutter == 0.0f) {
             // Both shutter halves of `volume` are identical; raymarch skips the second slice fetch.
             u->sunRad.w = 1.0f;
@@ -400,6 +402,16 @@ static bool validate_plume(const BsObject *source,const BsAetherUni *fields,bool
         bs_err_set(err,cap,"Scene3D plume flame_temp_k must be 0 or in [1200, 8000]");
         return false;
     }
+    float chemi=source->surface.z;
+    if (!isfinite(chemi) || chemi<0.f) {
+        bs_err_set(err,cap,"Scene3D plume chemiluminescence must be finite and >= 0");
+        return false;
+    }
+    float visc=source->surface.w;
+    if (!isfinite(visc) || visc<0.f) {
+        bs_err_set(err,cap,"Scene3D plume viscosity must be finite and >= 0");
+        return false;
+    }
     if (!isfinite(dropletUm) || (dropletUm!=0.f && (dropletUm<2.f || dropletUm>200.f))) {
         bs_err_set(err,cap,"Scene3D plume droplet_um must be 0 or in [2, 200]");
         return false;
@@ -415,12 +427,32 @@ static bool validate_plume(const BsObject *source,const BsAetherUni *fields,bool
         bs_err_set(err,cap,"Scene3D plume ground_albedo must be in [0, 1]");
         return false;
     }
-    float maxRes=(sflags || rmode!=BS_PLUME_RENDER_LEGACY) ? 485.f : 176.f;
-    bool bounded=hasAirBox || pitch>0;
+    float bEn=source->aux_maps.w;
+    if (!isfinite(bEn) || (bEn!=0.f && bEn!=1.f)) {
+        bs_err_set(err,cap,"Scene3D plume bounds enabled tag must be 0 or 1");
+        return false;
+    }
+    bool hasOwnBox=(bEn==1.f);
+    if (hasOwnBox) {
+        simd_float3 bc=source->aux_maps.xyz, bh=source->spec_tint.xyz;
+        float bf=source->spec_tint.w;
+        if (!isfinite(bc.x) || !isfinite(bc.y) || !isfinite(bc.z) ||
+            !isfinite(bh.x) || !isfinite(bh.y) || !isfinite(bh.z) ||
+            bh.x<=0.f || bh.y<=0.f || bh.z<=0.f ||
+            !isfinite(2.f*bh.x) || !isfinite(2.f*bh.y) || !isfinite(2.f*bh.z) ||
+            !isfinite(bf) || bf<0.f || bf>1.f) {
+            bs_err_set(err,cap,"Scene3D plume bounds require finite center, positive finite half_size and feather in [0, 1]");
+            return false;
+        }
+    }
+    float maxRes=(rmode!=BS_PLUME_RENDER_LEGACY) ? 485.f : 176.f;
+    bool bounded=hasAirBox || hasOwnBox || pitch>0;
+    bool velOk=isfinite(source->base.x) && isfinite(source->base.y) && isfinite(source->base.z) &&
+        (source->base.x!=0.f || source->base.y!=0.f || source->base.z!=0.f);
     if (!bounded || source->x.x<=0 || source->cone.x<=0 || source->cone.z<0 ||
-        source->optic.w<0 || source->optic.w>9 || source->base.y<=0 || resolution<24 || resolution>maxRes || age+shutter>240) {
+        source->optic.w<0 || source->optic.w>9 || !velOk || resolution<24 || resolution>maxRes || age+shutter>240) {
         bs_err_set(err,cap,
-            "Scene3D plume needs a box, positive radius, height and rise, burst 0–9, "
+            "Scene3D plume needs a box, positive radius and height, finite nonzero velocity, burst 0–9, "
             "24–176 legacy / 24–485 Metal AetherVol cells and age at most 240 s");
         return false;
     }

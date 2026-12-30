@@ -30,6 +30,8 @@
 #include <wchar.h>
 
 #include "media_shared.h"
+#include "png_check.h"
+#include "jpeg_check.h"
 #include "../linux/linear_seq.h"
 
 _Thread_local BsMediaErrorSlot bs_media_error_slot;
@@ -312,10 +314,15 @@ uint64_t bloodshot_image_open_slice(const uint8_t *path, uint64_t len,
   unsigned png_turn = 0;
   if (bs_is_png(file, size)) {
     png_turn = bs_png_orientation(file, size);
-    if (!png_turn || png_turn > 8) {
+    if (!png_turn || png_turn > 8 ||
+        !bs_png_valid(file, size, 0x7FFFFFFFu, BS_IMAGE_MAX_PIXELS)) {
       free(file);
       return bs_media_error("invalid, truncated or oversized PNG");
     }
+  } else if (bs_is_jpeg(file, size) &&
+             !bs_jpeg_valid(file, size, 0x7FFFFFFFu, BS_IMAGE_MAX_PIXELS)) {
+    free(file);
+    return bs_media_error("invalid, truncated or oversized JPEG");
   }
   IWICImagingFactory *f = bs_wic();
   if (!f) {
@@ -643,6 +650,36 @@ void bloodshot_image_close(uint64_t id) {
     images[i].data = NULL;
     images[i].id = 0;
   }
+}
+
+#include "png_write.h"
+
+// Writes premultiplied BGRA8 (is_bgra == 1, unpremultiplied in linear light) or
+// straight-alpha RGBA8 (is_bgra == 0) directly as a straight-alpha sRGB PNG,
+// bypassing pkg/ui's D3D12 screenshot writer (which omits unpremultiplication).
+// Returns 1 on success, 0 on invalid input or write failure.
+uint64_t bloodshot_image_write_png_slice(
+    const uint8_t *path_ptr, uint64_t path_len,
+    const uint8_t *px_ptr, uint64_t px_len,
+    uint64_t width, uint64_t height,
+    uint32_t is_bgra) {
+  if (!path_ptr || !path_len || path_len >= BS_MEDIA_PATH_MAX ||
+      memchr(path_ptr, 0, (size_t)path_len))
+    return 0;
+  if (!px_ptr || !width || !height || width > 0x7FFFFFFFu ||
+      height > 0x7FFFFFFFu || is_bgra > 1u)
+    return 0;
+  if (width > (uint64_t)(SIZE_MAX / 4u) ||
+      height > (uint64_t)(SIZE_MAX / (size_t)(width * 4u)) ||
+      px_len < width * height * 4u)
+    return 0;
+  char utf8[BS_MEDIA_PATH_MAX];
+  memcpy(utf8, path_ptr, (size_t)path_len);
+  utf8[path_len] = '\0';
+  return win_png_pixels(utf8, px_ptr, (uint32_t)width, (uint32_t)height,
+                        is_bgra != 0u)
+             ? 1u
+             : 0u;
 }
 
 uint64_t bloodshot_encoder_sha256(uint64_t handle, const uint8_t *bgra,

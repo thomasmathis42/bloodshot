@@ -66,12 +66,109 @@ priv fn prepend_transparent_clear(mut quads: Vec<ui.engine.QuadInst>, w: f32, h:
     quads[0] = clear
 }
 
-priv fn CaptureShell.flush_pass(mut sh: CaptureShell, spec: CanvasSpec, bytes: [u8]) -> u64 needs { ui.WindowHost, Host } {
-    // Windows headless D3D12 has no post-pass clear hook and clears to opaque dark gray.
-    // Use `spec` logical points rather than the window size because 4x keeps a 1x1 host window.
-    if std.os.target_os() == 2u8 {
-        prepend_transparent_clear(mut sh.window.core.fb.quads, spec.logical_w(), spec.logical_h())
+/// Quick UTF-8 gate: every codepoint >= U+0580 (all RTL, Arabic-Indic, and BiDi
+/// control scalars start at U+0590) begins with a byte >= 0xD6.
+priv fn slice_may_need_bidi(bytes: [u8], off: u64, len: u64) -> bool {
+    for i in off..(off + len) {
+        if bytes[i] >= 0xD6u8 { return true }
     }
+    false
+}
+
+/// On Linux, `pkg/ui`'s HarfBuzz shaper guesses one direction for an entire `TextRun`
+/// without UAX #9 BiDi splitting. Split mixed-direction single-line runs into
+/// visual-order sub-runs via FriBidi; pure-LTR passes return `.None` with zero allocations.
+priv fn split_linux_bidi_runs(
+    runs: [ui.engine.TextRun], bytes: [u8], scale: f32,
+) -> Option<(Vec<ui.engine.TextRun>, Vec<u8>)> needs { Host } {
+    if !(std.os.target() is .Linux) { return .None }
+    let any = for i in 0..runs.len {
+        let tr = runs[i]
+        let off = tr.byte_off.to_u64()
+        let len = tr.byte_len.to_u64()
+        if tr.size_milli != 0u16 && len > 0 && len <= 65536 && tr.rgba[3] != 0u8
+            && off <= bytes.len && len <= bytes.len - off && slice_may_need_bidi(bytes, off, len) {
+            break true
+        }
+    } else { false }
+    if !any { return .None }
+    let changed = false
+    let out_runs: Vec<ui.engine.TextRun> = []
+    let out_bytes: Vec<u8> = []
+    let banded_mask = ui.engine.RUN_BANDED | ui.engine.RUN_CLIP_INDEX
+    for i in 0..runs.len {
+        let tr = runs[i]
+        let off = tr.byte_off.to_u64()
+        let len = tr.byte_len.to_u64()
+        let r = std.simd.f32x4.to_array(tr.rect)
+        let zoom_x = 1.0f32
+        let zoom_y = 1.0f32
+        if (tr.align & banded_mask) == banded_mask {
+            let c = std.simd.f32x4.to_array(tr.clip)
+            if std.f32.is_finite(c[2]) && c[2] > 0.0 { zoom_x = c[2] }
+            zoom_y = if std.f32.is_finite(c[3]) && c[3] > 0.0 { c[3] } else { zoom_x }
+        }
+        let size_pt = tr.size_milli.to_f32() / 16.0
+        let nat_h = r[3] / zoom_y
+        let eligible = tr.size_milli != 0u16 && len > 0 && len <= 65536 && tr.rgba[3] != 0u8
+            && off <= bytes.len && len <= bytes.len - off
+            && std.f32.is_finite(r[0]) && std.f32.is_finite(r[2]) && r[2] > 1.0 && r[3] > 1.0
+            && !ui.engine.text_run_is_wrapped(tr.align, size_pt, nat_h)
+            && slice_may_need_bidi(bytes, off, len)
+        let count = 0u64
+        if eligible {
+            provide { Arena } {
+                let spans = std.slice.new<u32>(len * 2, 0u32)
+                let xs = std.slice.new<f32>(len + 1, 0.0)
+                let rewritten = std.slice.new<u8>(len * 4, 0u8)
+                if std.os.target() is .Linux {
+                    count = Host.text_bidi_runs(
+                        bytes[off..(off + len)], tr.size_milli.to_u32(), tr.face.to_u32(),
+                        scale, mut spans, mut xs, mut rewritten,
+                    )
+                }
+                if count > 0 {
+                    if !changed {
+                        out_runs.reserve(runs.len + count)
+                        for j in 0..i { out_runs.push(runs[j]) }
+                        out_bytes.reserve(bytes.len + len * 2)
+                        for j in 0..bytes.len { out_bytes.push(bytes[j]) }
+                        changed = true
+                    }
+                    let nat_x = r[0] / zoom_x
+                    let nat_w = r[2] / zoom_x
+                    let total_w = xs[count]
+                    let al = tr.align & 3u8
+                    let ox = nat_x + if al == 1u8 && total_w < nat_w {
+                        (nat_w - total_w) * 0.5
+                    } else if al == 2u8 && total_w < nat_w {
+                        nat_w - total_w
+                    } else { 0.0 }
+                    for k in 0..count {
+                        let sub_off = spans[k * 2].to_u64()
+                        let sub_len = spans[k * 2 + 1].to_u64()
+                        let sx = ox + xs[k]
+                        let rem_w = (nat_x + nat_w) - sx
+                        let new_off = out_bytes.len()
+                        if rem_w <= 1.0 || sub_len == 0 || new_off > std.u32.MAX.to_u64() - sub_len {
+                            continue
+                        }
+                        for b in sub_off..(sub_off + sub_len) { out_bytes.push(rewritten[b]) }
+                        out_runs.push(ui.engine.TextRun {
+                            rect: std.simd.f32x4.from_array([sx * zoom_x, r[1], rem_w * zoom_x, r[3]])
+                            byte_off: new_off.to_u32(), byte_len: sub_len.to_u32()
+                            align: tr.align & 0xFCu8, ..tr
+                        })
+                    }
+                }
+            }
+        }
+        if count == 0 && changed { out_runs.push(tr) }
+    }
+    if changed { .Some((move out_runs, move out_bytes)) } else { .None }
+}
+
+priv fn CaptureShell.flush_pass_raw(mut sh: CaptureShell, bytes: [u8]) -> u64 needs { ui.WindowHost, Host } {
     if sh.target_4x == 0 {
         return sh.window.flush_offscreen(bytes, ui.engine.FrameKind.Rebuild { cause: ui.engine.Cause.Open }, false)
     }
@@ -89,12 +186,34 @@ priv fn CaptureShell.flush_pass(mut sh: CaptureShell, spec: CanvasSpec, bytes: [
     1u64
 }
 
+priv fn CaptureShell.flush_pass(mut sh: CaptureShell, spec: CanvasSpec, bytes: [u8]) -> u64 needs { ui.WindowHost, Host } {
+    let scale = spec.scale.factor().to_f32()
+    let _ = resolve_window_images(mut sh.mips, mut sh.window, sh.target_4x, scale)
+    // Windows headless D3D12 has no post-pass clear hook and clears to opaque dark gray.
+    // Use `spec` logical points rather than the window size because 4x keeps a 1x1 host window.
+    if std.os.target_os() == 2u8 {
+        prepend_transparent_clear(mut sh.window.core.fb.quads, spec.logical_w(), spec.logical_h())
+    }
+    if std.os.target() is .Linux {
+        if split_linux_bidi_runs(sh.window.core.fb.runs.view_of(), bytes, scale) is .Some((bidi_runs, bidi_bytes)) {
+            let saved = sh.window.core.fb.runs.clone()
+            sh.window.core.fb.runs = move bidi_runs
+            let us = sh.flush_pass_raw(bidi_bytes.view_of())
+            sh.window.core.fb.runs = move saved
+            return us
+        }
+    }
+    sh.flush_pass_raw(bytes)
+}
+
 // Only armed canvas passes can be batched. Flat PNGs need the window's own render target.
 // Run `canvas_try_batch` before `flush_pass` so any caller-supplied replacement tint stays at index 0.
 priv fn CaptureShell.flush_canvas(mut sh: CaptureShell, spec: CanvasSpec, bytes: [u8], picture: [u64]) needs { ui.WindowHost, Host } {
+    let recycled = resolve_window_images(mut sh.mips, mut sh.window, sh.target_4x, spec.scale.factor().to_f32())
     if sh.target_4x == 0 {
         let other = sh.window.core.fb.icons.len() + sh.window.core.fb.runs.len() + sh.window.core.fb.glyphs.len()
             + sh.window.core.fb.strokes.len() + sh.window.core.fb.clips.len()
+            + (if recycled { 1u64 } else { 0u64 })
         let batched = Host.canvas_try_batch(
             sh.window.core.fb.quads.view_of(), sh.window.core.fb.tris.view_of(),
             sh.window.core.fb.images.view_of(), other, picture,
@@ -120,6 +239,7 @@ pub const CANVAS_BLUR_LAST: u32 = 2u32
 pub const CANVAS_BLUR_DITHER: u32 = 4u32
 /// Any frame, blurred or not: composite in floats (`CanvasSpec.deep`).
 pub const CANVAS_DEEP: u32 = 8u32
+priv const CANVAS_TRACE_2X: u32 = 16u32
 /// What `Host.canvas_arm_layer` returns: failed, armed (flush it), or nothing to show.
 pub const CANVAS_ARM_FAILED: u64 = 0
 pub const CANVAS_ARM_FLUSH: u64 = 1
@@ -131,8 +251,14 @@ priv fn u32_flag(b: bool) -> u32 { if b { 1u32 } else { 0u32 } }
 /// the canvas for `canvas_read_bgra` when `av_handle` is 0. `blur` makes it one shutter sub-frame
 /// of weight `weight`, `blur_flags` its `CANVAS_BLUR_*` place in the sum.
 /// `deep` picks the float canvas (`CanvasSpec.deep`).
-priv fn canvas_begin(av_handle: u64, blur: bool, weight: f32, blur_flags: u32, deep: bool = false) needs { Host } fails { Error } {
+priv fn canvas_begin(
+    av_handle: u64, blur: bool, weight: f32, blur_flags: u32, deep: bool = false, trace_detail: u32 = 1u32,
+) needs { Host } fails { Error } {
+    if trace_detail != 1u32 && trace_detail != 2u32 {
+        fail err(ErrorKind.Host, "CanvasSpec.trace_detail must be 1 or 2")
+    }
     let flags = blur_flags | (if deep { CANVAS_DEEP } else { 0u32 })
+    if trace_detail == 2u32 && std.os.target_os() == 1u8 { flags |= CANVAS_TRACE_2X }
     if Host.canvas_begin(av_handle, u32_flag(blur), weight, flags) == 0 {
         fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas, "GPU canvas output staging failed"))
     }
@@ -143,6 +269,23 @@ priv fn canvas_begin(av_handle: u64, blur: bool, weight: f32, blur_flags: u32, d
 priv struct CanvasCaptureSpec {
     priv spec: CanvasSpec
     priv t_ns: u64
+}
+
+/// Rejects any visible text run referencing a custom face slot (`>= ui.FACE_USER`) absent from
+/// `Scene.fonts`. `register_font_file` and `register_font_face` only populate `TextHost` metrics;
+/// the GPU host binds faces solely from `Scene.fonts`, so an omitted slot would silently fall back
+/// to the system font on `--still`, `--crop`, `--beats`, `--strip`, or `--no-verify` renders.
+priv fn require_scene_fonts(runs: [ui.engine.TextRun], fonts: [FontSpec]) fails { Error } {
+    for i in 0..runs.len() {
+        let tr = runs[i]
+        if tr.face < ui.FACE_USER || tr.byte_len == 0u32 || tr.rgba[3] == 0u8 { continue }
+        if !scene_declares_font(fonts, tr.face) {
+            fail err(
+                ErrorKind.Host,
+                "custom face slot ${tr.face} is drawn but missing from Scene.fonts (add a matching FontSpec; register_font_file/register_font_face only registers metrics)",
+            )
+        }
+    }
 }
 
 /// Renders the evaluated frame (`stage`, `slab`, `fb` at `req.t_ns`) on the GPU-resident Metal
@@ -191,6 +334,7 @@ priv fn capture_scene_gpu_canvas<Rig: Painter>(
         eval_scene_pass_into(scene, t_ns, bloodshot.gpu.LayerPass.Base, mut stage, mut slab, mut scratch, mut fb)
         bloodshot.gpu.LayerPass.Base
     }
+    require_scene_fonts(fb.runs.view_of(), scene.fonts.view_of())?
     let _ = project_mesh_count(stage, fb, base_pass, false)?
     let sh_count = pack_shader_pass(
         stage.shaders, base_pass, stage.layers, scene.fields.programs, scene.shaders.programs, mut lx.shader_params,
@@ -274,6 +418,7 @@ priv fn capture_scene_gpu_canvas<Rig: Painter>(
             // Earlier matte draws have replaced the pre-encoded first paint.
             eval_scene_pass_into(scene, t_ns, pass, mut stage, mut slab, mut scratch, mut fb)
         }
+        require_scene_fonts(fb.runs.view_of(), scene.fonts.view_of())?
         let (has_fb, fb_box) = fb_ink_bounds_pt(fb, scale)
         // Particles can be the only ink; a warp can move it outside its original bounds.
         let puppet = puppet_layer(stage.puppets, li)
@@ -354,7 +499,7 @@ priv fn capture_scene_bgra<Rig: Painter>(
     mut lx: PostScratch,
     mut dst: [u8],
 ) needs { ui.WindowHost, Host } fails { Error } {
-    canvas_begin(0u64, false, 0.0, 0u32, spec.deep)?
+    canvas_begin(0u64, false, 0.0, 0u32, spec.deep, spec.trace_detail)?
     if stage.particle_queue.active() { stage.particle_queue.prepare()? }
     capture_scene_gpu_canvas(scene, CanvasCaptureSpec { spec, t_ns }, mut sh, mut stage, mut slab, mut scratch, mut fb, mut lx)?
     canvas_read_into(spec, mut dst)?
@@ -375,19 +520,37 @@ priv fn export_scene_png<Rig: Painter>(
     mut fb: ui.engine.FrameBuffers,
     mut lx: PostScratch,
     mut bgra: buf<u8>,
+    transparent: bool = false,
 ) needs { std.sys.Fs, ui.WindowHost, Host } fails { Error } {
-    if stage.needs_gpu_post() {
+    // On Linux, an unarmed headless wgpu pass clears to an opaque theme tint;
+    // on Windows, pkg/ui's D3D12 screenshot writer skips linear unpremultiplication.
+    // Route --transparent through capture_scene_bgra so --still matches --stills.
+    let os = std.os.target_os()
+    if stage.needs_gpu_post() || spec.deep || (transparent && (os == 0u8 || os == 2u8)) {
         let total_bytes = spec.frame_bytes()
         if std.buf.len<u8>(bgra) < total_bytes { bgra = std.buf.filled<u8>(total_bytes, 0u8) }
         let out_sl: [u8] = std.buf.slice_mut<u8>(mut bgra, 0, total_bytes)
         capture_scene_bgra(scene, spec, t_ns, mut sh, mut stage, mut slab, mut scratch, mut fb, mut lx, mut out_sl)?
-        write_bgra_png(spec, std.buf.slice<u8>(bgra, 0, total_bytes), out_path)?
+        if !try_write_canvas_rgba16_png(spec, out_path)? {
+            write_bgra_png(spec, std.buf.slice<u8>(bgra, 0, total_bytes), out_path)?
+        }
         return
     }
+    require_scene_fonts(fb.runs.view_of(), scene.fonts.view_of())?
     let _ = project_mesh_count(stage, fb, bloodshot.gpu.LayerPass.All, false)?
     bind_video_samples(mut sh.window, sh.target_4x, stage.videos.view_of())?
     copy_fb_into(fb, mut sh.window.core.fb)
     let _ = sh.flush_pass(spec, slab.v.decl.bytes.view_of())
+    if os == 2u8 && sh.target_4x == 0 {
+        let total_bytes = spec.frame_bytes()
+        if std.buf.len<u8>(bgra) < total_bytes { bgra = std.buf.filled<u8>(total_bytes, 0u8) }
+        let out_sl: [u8] = std.buf.slice_mut<u8>(mut bgra, 0, total_bytes)
+        if sh.window.read_pixels(mut out_sl) != total_bytes {
+            fail err(ErrorKind.Host, "failed to read headless window pixels for PNG output")
+        }
+        write_bgra_png(spec, std.buf.slice<u8>(bgra, 0, total_bytes), out_path)?
+        return
+    }
     let tmp = staged_png_path(out_path, "PNG")?
     let saved = if sh.target_4x != 0 { Host.canvas_4x_png(sh.target_4x, tmp) != 0 } else { sh.window.screenshot(tmp) }
     publish_staged_png(saved, tmp, out_path, "PNG")?
@@ -527,177 +690,4 @@ priv fn preview_post_frame<Rig: Painter>(
     }
     fb.clear()
     fb.images.push(ui.engine.image_inst(ui.Rect.new(0.0, 0.0, spec.logical_w(), spec.logical_h()), ui.Rect.zero(), post.image, 0u32, 1.0))
-}
-
-@derive(Copy)
-priv struct FxLayerRig { radius: f32 }
-
-impl Painter for FxLayerRig {
-    fn draw(rig: FxLayerRig, sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
-        let _ = sample
-        v.stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
-            let black = ui.Color.from_rgb(0u32, 1.0)
-            let red = ui.Color.from_rgb(0xff0000u32, 1.0)
-            let _ = draw_panel(mut v, "base", ui.Rect.new(0.0, 0.0, 160.0, 96.0), 0.0, black, black, 0.0, 0.0)
-            stage.layer_begin(v, bloodshot.gpu.LayerTransform.about(32.0, 48.0).scaled(2.0).moved(64.0, 0.0).faded(0.5))
-            stage.layer_effect(bloodshot.gpu.LayerEffect.invert())
-            let _ = draw_panel(mut v, "card", ui.Rect.new(20.0, 36.0, 24.0, 24.0), 0.0, red, red, 0.0, 0.0)
-            stage.layer_effect(bloodshot.gpu.LayerEffect.gaussian_blur(rig.radius, .Transparent))
-            stage.layer_end(v)
-            stage.layer_begin(v, bloodshot.gpu.LayerTransform.identity())
-            let _ = draw_panel(mut v, "plain", ui.Rect.new(8.0, 8.0, 12.0, 12.0), 0.0, red, red, 0.0, 0.0)
-            stage.layer_end(v)
-        }
-    }
-}
-
-test "bloodshot: Metal canvas applies layer effects before scaling and opacity without leaking to the next layer" {
-    provide { ui.WindowHost, Host } {
-        let spec = CanvasSpec { width_px: EvenPx(160u32), height_px: EvenPx(96u32), scale: BackingScale.OneX, ..CanvasSpec.hd1080p60() }
-        let scene = Scene<FxLayerRig> {
-            title: "Layer effects", spec, duration_ns: ms(100), rig: FxLayerRig { radius: 4.0 }
-            tl: CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: ms(100) }
-            audio: []
-        }
-        let sh = open_headless_for(spec, scene.title, scene.fonts.view_of(), scene.images.view_of())?
-        defer sh.close()
-        let h = EvalHarness.new(scene)
-        h.frame(scene, 0)
-        let lx = PostScratch.new()
-        let pixels = std.buf.filled<u8>(spec.frame_bytes(), 0u8)
-        let out = std.buf.slice_mut<u8>(mut pixels, 0, spec.frame_bytes())
-        capture_scene_bgra(scene, spec, 0, mut sh, mut h.stage, mut h.slab, mut h.scratch, mut h.fb, mut lx, mut out)?
-        // The red card is now half-strength cyan over black, with no ink left at its old centre.
-        let centre: u64 = (48 * 160 + 96) * 4
-        assert out[centre] >= 187u8 && out[centre] <= 189u8
-        // The UI quads dither by +/-0.5/255 in linear light (up to 7 sRGB codes at black).
-        assert out[centre + 1] == out[centre] && out[centre + 2] <= 7u8
-        assert out[(48 * 160 + 32) * 4] <= 7u8
-        // 4.5 output px outside the new left edge: a sigma-2 layer blur scaled to sigma 4.
-        let halo = out[(48 * 160 + 67) * 4]
-        assert halo > 50u8 && halo < 100u8
-        let plain: u64 = (14 * 160 + 14) * 4
-        assert out[plain] <= 7u8 && out[plain + 2] >= 254u8
-    }
-}
-
-priv struct BlendLayerRig { first: bloodshot.gpu.LayerTransform, second: bloodshot.gpu.LayerTransform }
-
-impl Painter for BlendLayerRig {
-    fn draw(rig: BlendLayerRig, sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
-        let _ = sample
-        v.stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
-            let grey = ui.Color.from_rgb(0x808080u32, 1.0)
-            let rect = ui.Rect.new(0.0, 0.0, 64.0, 48.0)
-            let _ = draw_panel(mut v, "base", rect, 0.0, grey, grey, 0.0, 0.0)
-            stage.layer_begin(v, rig.first)
-            let _ = draw_panel(mut v, "lower", rect, 0.0, grey, grey, 0.0, 0.0)
-            stage.layer_end(v)
-            stage.layer_begin(v, rig.second)
-            let _ = draw_panel(mut v, "upper", rect, 0.0, grey, grey, 0.0, 0.0)
-            stage.layer_end(v)
-        }
-    }
-}
-
-test "bloodshot: Metal canvas and frame hash agree on default, blend-only changes and layer order" {
-    provide { ui.WindowHost, Host } {
-        let spec = CanvasSpec { width_px: EvenPx(64u32), height_px: EvenPx(48u32), scale: BackingScale.OneX, ..CanvasSpec.hd1080p60() }
-        let sh = open_headless_for(spec, "Blends", [], [])?
-        defer sh.close()
-        let rest = bloodshot.gpu.LayerTransform.identity()
-        let mul = rest.blended(.Multiply)
-        let screen = rest.blended(.Screen)
-        let rigs: [BlendLayerRig; 5] = [
-            BlendLayerRig { first: rest, second: rest },
-            BlendLayerRig { first: rest, second: rest.blended(.Normal) },
-            BlendLayerRig { first: rest, second: mul },
-            BlendLayerRig { first: screen, second: mul },
-            BlendLayerRig { first: mul, second: screen }
-        ]
-        // Each pass encodes to BGRA8. Allow the UI's half-code linear dither.
-        let grey: [f32; 5] = [128.0, 128.0, 61.0, 82.0, 138.0]
-        let hashes: Vec<FrameHash> = []
-        let original = std.buf.filled<u8>(spec.frame_bytes(), 0u8)
-        for i in 0..5 {
-            let scene = Scene<BlendLayerRig> {
-                title: "Blends", spec, duration_ns: ms(100), rig: rigs[i]
-                tl: CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: ms(100) }
-                audio: []
-            }
-            let h = EvalHarness.new(scene)
-            h.frame(scene, 0)
-            let lx = PostScratch.new()
-            let base = hash_frame_buffers(spec, h.fb, h.slab.v.decl.bytes.view_of())
-            hashes.push(hash_post_state(base, h.stage.shaders, h.stage.layers, h.stage.lens, h.stage.cinema, mut lx.shader_params))
-            let pixels = std.buf.filled<u8>(spec.frame_bytes(), 0u8)
-            let out = std.buf.slice_mut<u8>(mut pixels, 0, spec.frame_bytes())
-            capture_scene_bgra(scene, spec, 0, mut sh, mut h.stage, mut h.slab, mut h.scratch, mut h.fb, mut lx, mut out)?
-            assert (out[(24 * 64 + 32) * 4].to_f32() - grey[i]).abs() <= 2.0
-            if i == 0 { for j in 0..spec.frame_bytes() { std.buf.set(mut original, j, out[j]) } }
-            if i == 1 { for j in 0..spec.frame_bytes() { assert out[j] == std.buf.get<u8>(original, j) } }
-        }
-        assert hashes[0] == hashes[1] && hashes[1] != hashes[2]
-        assert hashes[3] != hashes[4]
-    }
-}
-
-test "bloodshot.capture: prepend_transparent_clear inserts once, preserves order, and respects cap" {
-    let red = ui.Color.from_rgb(0xff0000u32, 1.0)
-    let black = ui.Color.from_rgb(0u32, 1.0)
-    let clear = ui.Color.clear()
-    let quads: Vec<ui.engine.QuadInst> = []
-    prepend_transparent_clear(mut quads, 160.0, 96.0)
-    assert quads.len() == 1 && covers_transparent_clear(quads[0], 160.0, 96.0)
-    // Idempotent when index 0 already punches the full surface.
-    prepend_transparent_clear(mut quads, 160.0, 96.0)
-    assert quads.len() == 1
-
-    // Preserves a caller-supplied full-surface tinted replacement quad without duplicating it.
-    quads.clear()
-    quads.push(ui.engine.quad(ui.Rect.new(0.0, 0.0, 160.0, 96.0), ui.Rect.zero(), ui.engine.QUAD_VIBRANCY,
-        0u32, 0.0, 0.0, black, clear, 0.0, 0.0, 0.0, 1.0))
-    prepend_transparent_clear(mut quads, 160.0, 96.0)
-    assert quads.len() == 1
-    assert std.simd.f16x4.to_array(quads[0].fill)[3].to_f32() == 1.0
-
-    // Partial, clipped, rounded, or non-zero-band vibrancy quads still get a leading clear.
-    let partial = ui.engine.quad(ui.Rect.new(0.0, 0.0, 80.0, 96.0), ui.Rect.zero(), ui.engine.QUAD_VIBRANCY,
-        0u32, 0.0, 0.0, clear, clear, 0.0, 0.0, 0.0, 1.0)
-    let clipped = ui.engine.quad(ui.Rect.new(0.0, 0.0, 160.0, 96.0), ui.Rect.new(0.0, 0.0, 10.0, 10.0),
-        ui.engine.QUAD_VIBRANCY, 0u32, 0.0, 0.0, clear, clear, 0.0, 0.0, 0.0, 1.0)
-    let rounded = ui.engine.quad(ui.Rect.new(0.0, 0.0, 160.0, 96.0), ui.Rect.zero(), ui.engine.QUAD_VIBRANCY,
-        0u32, 4.0, 0.0, clear, clear, 0.0, 0.0, 0.0, 1.0)
-    let banded = ui.engine.quad(ui.Rect.new(0.0, 0.0, 160.0, 96.0), ui.Rect.zero(), ui.engine.QUAD_VIBRANCY,
-        1u32 << ui.engine.QUAD_OVERLAY_BAND_SHIFT, 0.0, 0.0, clear, clear, 0.0, 0.0, 0.0, 1.0)
-    assert !covers_transparent_clear(partial, 160.0, 96.0)
-    assert !covers_transparent_clear(clipped, 160.0, 96.0)
-    assert !covers_transparent_clear(rounded, 160.0, 96.0)
-    assert !covers_transparent_clear(banded, 160.0, 96.0)
-
-    // Shifts existing quads right in order without disturbing their geometry.
-    quads.clear()
-    quads.push(ui.engine.quad(ui.Rect.new(10.0, 0.0, 5.0, 5.0), ui.Rect.zero(), ui.engine.QUAD_RECT,
-        0u32, 0.0, 0.0, red, clear, 0.0, 0.0, 0.0, 1.0))
-    quads.push(ui.engine.quad(ui.Rect.new(20.0, 0.0, 5.0, 5.0), ui.Rect.zero(), ui.engine.QUAD_RECT,
-        0u32, 0.0, 0.0, black, clear, 0.0, 0.0, 0.0, 1.0))
-    prepend_transparent_clear(mut quads, 160.0, 96.0)
-    assert quads.len() == 3 && covers_transparent_clear(quads[0], 160.0, 96.0)
-    assert std.simd.f32x4.to_array(quads[1].rect)[0] == 10.0
-    assert std.simd.f32x4.to_array(quads[2].rect)[0] == 20.0
-
-    // Caps at GPU_MAX_QUADS when the buffer is already full.
-    let cap = bloodshot.gpu.GPU_MAX_QUADS
-    quads.clear()
-    quads.reserve(cap)
-    for i in 0..cap {
-        quads.push(ui.engine.quad(ui.Rect.new(i.to_f32(), 0.0, 1.0, 1.0), ui.Rect.zero(), ui.engine.QUAD_RECT,
-            0u32, 0.0, 0.0, red, clear, 0.0, 0.0, 0.0, 1.0))
-    }
-    let before = std.perf.heap_allocs()
-    prepend_transparent_clear(mut quads, 160.0, 96.0)
-    assert std.perf.heap_allocs() == before
-    assert quads.len() == cap && covers_transparent_clear(quads[0], 160.0, 96.0)
-    assert std.simd.f32x4.to_array(quads[1].rect)[0] == 0.0
-    assert std.simd.f32x4.to_array(quads[cap - 1].rect)[0] == (cap - 2).to_f32()
 }

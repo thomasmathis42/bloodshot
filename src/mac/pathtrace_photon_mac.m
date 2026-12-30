@@ -20,14 +20,15 @@ typedef struct {
     float cell;
     simd_float4 caster;
     float sunDist;
-    float pad[3];
+    uint32_t dispersive;
+    float pad[2];
 } BsPhotonLaunch;
 _Static_assert(sizeof(BsPhotonLaunch) == 48, "BsPhotonLaunch must match MSL PhotonLaunch");
 
 static id<MTLBuffer> g_caustics, g_causticHash;
 static id<MTLTexture> g_photonGeo, g_focusTmp;
 static id<MTLComputePipelineState> g_guidePSO[BsTraversalCount], g_shootPSO[BsTraversalCount], g_gatherPSO;
-static bool g_hasShot;
+static bool g_hasShot, g_dispersive;
 
 NSString *bs_trace_photon(void) {
     static const char k_msl[] = {
@@ -109,9 +110,11 @@ static bool ensure_photon_tex(id<MTLTexture> __strong *tex, uint32_t w, uint32_t
     return *tex != nil;
 }
 
-static void bind_photon_scene(id<MTLComputeCommandEncoder> ce, BsAccel tree,
+static void bind_photon_scene(id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> ce, BsAccel tree,
                               const BsTrace *frame, const BsTraceBank *bank) {
+    bs_trace_accel_wait(cb, ce);
     [ce setAccelerationStructure:tree atBufferIndex:0];
+    if (tree) [ce useResource:tree usage:MTLResourceUsageRead];
     NSArray<BsAccel> *list = frame->burnMeshes ?: bank->meshes;
     const NSUInteger n = list.count;
     id<MTLResource> __unsafe_unretained buf[256];
@@ -192,7 +195,15 @@ id<MTLCommandBuffer> bs_photon_shoot(id<MTLCommandBuffer> cb, BsAccel tree, BsTr
         if (!g_gatherPSO) return nil;
     }
 
-    const NSUInteger screenBytes = (NSUInteger)w * (NSUInteger)h * 3u * sizeof(uint32_t);
+    // A fourth plane counts dispersive arrivals for the chroma filter.
+    g_dispersive = false;
+    for (NSUInteger i = 0; i < frame->count; ++i) {
+        if (objects[i].medium.w > 1.f && objects[i].optic.z > 0.f) {
+            g_dispersive = true;
+            break;
+        }
+    }
+    const NSUInteger screenBytes = (NSUInteger)w * h * (g_dispersive ? 4u : 3u) * sizeof(uint32_t);
     const NSUInteger hashBytes = (NSUInteger)kCausticHashSlots * 4u * sizeof(uint32_t);
     if (!g_caustics || g_caustics.length < screenBytes || g_caustics.device != cb.device)
         g_caustics = [cb.device newBufferWithLength:screenBytes options:MTLResourceStorageModePrivate];
@@ -217,26 +228,28 @@ id<MTLCommandBuffer> bs_photon_shoot(id<MTLCommandBuffer> cb, BsAccel tree, BsTr
     id<MTLComputeCommandEncoder> gce = bs_metal_compute(cb, "Scene3D photon guide", err, cap);
     if (!gce) return nil;
     [gce setComputePipelineState:g_guidePSO[moving]];
-    bind_photon_scene(gce, tree, frame, &bank);
+    bind_photon_scene(cb, gce, tree, frame, &bank);
     [gce setTexture:g_photonGeo atIndex:1];
     [gce dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
     [gce endEncoding];
 
     const float cell = compute_caustic_cell(frame, h, count);
-    const bool chunked = count > kPhotonChunk;
+    // Bound the worst case by the same number of paths per command buffer.
+    const uint32_t chunk = g_dispersive ? kPhotonChunk / 4u : kPhotonChunk;
+    const bool chunked = count > chunk;
     id<MTLComputeCommandEncoder> pce = nil;
     for (uint32_t j = 0; j < nLights; ++j) {
         if (!is_caustic_light(&objects[j])) continue;
         float sunDist = 0.f;
         if (objects[j].finish.w == BS_DRAW_DIRECTIONAL)
             sunDist = compute_sun_dist(frame, simd_normalize(objects[j].z.xyz));
-        for (uint32_t off = 0; off < count; off += kPhotonChunk) {
-            const uint32_t n = MIN(count - off, (uint32_t)kPhotonChunk);
+        for (uint32_t off = 0; off < count; off += chunk) {
+            const uint32_t n = MIN(count - off, chunk);
             if (!pce) {
                 pce = bs_metal_compute(cb, "Scene3D transmit photons", err, cap);
                 if (!pce) return nil;
                 [pce setComputePipelineState:g_shootPSO[moving]];
-                bind_photon_scene(pce, tree, frame, &bank);
+                bind_photon_scene(cb, pce, tree, frame, &bank);
                 [pce setTexture:g_photonGeo atIndex:1];
                 [pce setBuffer:g_caustics offset:0 atIndex:10];
                 [pce setBuffer:g_causticHash offset:0 atIndex:11];
@@ -245,7 +258,7 @@ id<MTLCommandBuffer> bs_photon_shoot(id<MTLCommandBuffer> cb, BsAccel tree, BsTr
             }
             const BsPhotonLaunch launch = {
                 .source = j, .offset = off, .count = count, .cell = cell,
-                .caster = frame->causticCaster, .sunDist = sunDist,
+                .caster = frame->causticCaster, .sunDist = sunDist, .dispersive = g_dispersive,
             };
             [pce setBytes:&launch length:sizeof(launch) atIndex:8];
             [pce dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
@@ -289,16 +302,23 @@ bool bs_photon_gather(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture
         [blit endEncoding];
         return true;
     }
-    for (uint32_t axis = 0; axis < 2u; ++axis) {
+    // Ping-pong the narrow density pass and optional chroma exchange.
+    // Only the last vertical pass composites over src.
+    const uint32_t passes = g_dispersive ? 4u : 2u;
+    id<MTLTexture> input = src;
+    for (uint32_t pass = 0; pass < passes; ++pass) {
+        id<MTLTexture> output = (pass & 1u) ? dst : g_focusTmp;
         id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb, "Scene3D gather photons", err, cap);
         if (!ce) return false;
         [ce setComputePipelineState:g_gatherPSO];
-        [ce setBytes:&axis length:sizeof(axis) atIndex:8];
+        const uint32_t gather[2] = {pass, passes};
+        [ce setBytes:gather length:sizeof(gather) atIndex:8];
         [ce setBuffer:g_caustics offset:0 atIndex:10];
         [ce setTexture:src atIndex:0];
         [ce setTexture:g_photonGeo atIndex:1];
-        [ce setTexture:axis ? g_focusTmp : src atIndex:2];
-        [ce setTexture:axis ? dst : g_focusTmp atIndex:3];
+        [ce setTexture:input atIndex:2];
+        [ce setTexture:output atIndex:3];
+        input = output;
         if (!bs_metal_dispatch(ce, w, h)) return false;
     }
     return true;

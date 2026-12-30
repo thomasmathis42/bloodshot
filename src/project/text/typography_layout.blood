@@ -11,6 +11,66 @@ priv fn proj_typo_overflow_value(v: PJson, filtered: bool) -> PJson {
         v
     }
 }
+/// Single-line native `TextRun` box height in ems. Matches `pkg/ui`'s
+/// `single_line_field_text_band` (`2.0`) so every backend stays strictly below
+/// `ui.engine.RUN_WRAP_HEIGHT_RATIO` (`2.2`) after 1/16 pt `size_milli` rounding
+/// and `f32` scale unscaling, while giving tall-metric faces (such as Segoe UI at
+/// `2724/2048 = 1.3301` em) headroom for descenders, ascenders, and raster rounding.
+priv const TEXT_RUN_BOX_EM: f64 = 2.0
+
+/// Alignment row height (`16/13 * size`, clamped to `rect_h` for a single line) used
+/// for `valign` and baseline placement, matching `compile_project_glyph`.
+priv fn text_row_box_height(size: f64, lines: i64, rect_h: f64) -> f64 {
+    let natural = size * 16.0 / 13.0
+    if lines == 1 && rect_h < natural { rect_h } else { natural }
+}
+
+/// Native `TextRun` clip box height emitted symmetrically around each plain-text row
+/// center by `draw_project_generator`. Widening from `text_row_box_height` preserves
+/// the exact baseline `(y - pad) + (h + 2 * pad + asc - desc) * 0.5`.
+priv fn text_run_box_height(size: f64) -> f64 {
+    size * TEXT_RUN_BOX_EM
+}
+
+/// Returns the maximum `(top, bottom)` ink overhang past a plain-text line's native `TextRun`
+/// clip box `[0, line_h]` when centered on `(line_h + ascent - descent) * 0.5`.
+priv fn text_run_vertical_overflow(row: PJson, line_h: f64, ascent: f64, descent: f64) -> (f64, f64) {
+    let base_h = (line_h + ascent - descent) * 0.5
+    let top_ov: f64 = 0.0
+    let bot_ov: f64 = 0.0
+    if pjson_get(row, "line_metrics") is .Some(lmv) {
+        let .Arr(items) = lmv else { return (top_ov, bot_ov) }
+        for i in 0..items.len() {
+            let .Some(iv) = pjson_get(items[i], "ink") else { continue }
+            let .Arr(link) = iv else { continue }
+            if link.len() < 4 { continue }
+            let l_up = pjson_as_f64(link[1]) ?? 0.0
+            let l_h = pjson_as_f64(link[3]) ?? 0.0
+            if !(l_h > 0.0) { continue }
+            let t = -(base_h + l_up)
+            let b = base_h + l_up + l_h - line_h
+            if t > top_ov { top_ov = t }
+            if b > bot_ov { bot_ov = b }
+        }
+        return (top_ov, bot_ov)
+    }
+    if pjson_get(row, "ink") is .Some(iv) {
+        if iv is .Arr(link) {
+            if link.len() >= 4 {
+                let l_up = pjson_as_f64(link[1]) ?? 0.0
+                let l_h = pjson_as_f64(link[3]) ?? 0.0
+                if l_h > 0.0 {
+                    let t = -(base_h + l_up)
+                    let b = base_h + l_up + l_h - line_h
+                    if t > top_ov { top_ov = t }
+                    if b > bot_ov { bot_ov = b }
+                }
+            }
+        }
+    }
+    (top_ov, bot_ov)
+}
+
 priv fn proj_typo_layout(source: PJson, row: PJson, rect: PJson) -> PJson fails { ProjError } {
     let .Arr(rv) = rect else { fail proj_failed("expected [x,y,width,height]") }
     if rv.len() != 4 { fail proj_failed("expected [x,y,width,height]") }
@@ -18,13 +78,11 @@ priv fn proj_typo_layout(source: PJson, row: PJson, rect: PJson) -> PJson fails 
     let y = pjson_as_f64(rv[1]) ?? 0.0
     let width = pjson_as_f64(rv[2]) ?? 0.0
     let height = pjson_as_f64(rv[3]) ?? 0.0
-    let size_v = pjson_get(source, "size") ?? PJson.Int(64); let natural = (pjson_as_f64(size_v) ?? 64.0) * 16.0 / 13.0
-    let lines = pjson_get_i64(row, "lines") ?? 1; let line_height = pjson_as_f64(pjson_get(row, "line_height") ?? PJson.Float(0.0)) ?? 0.0
-    let line = if lines == 1 {
-        if natural <= height { natural } else { height }
-    } else {
-        natural
-    }
+    let size_v = pjson_get(source, "size") ?? PJson.Int(64)
+    let size_f = pjson_as_f64(size_v) ?? 64.0
+    let lines = pjson_get_i64(row, "lines") ?? 1
+    let line_height = pjson_as_f64(pjson_get(row, "line_height") ?? PJson.Float(0.0)) ?? 0.0
+    let line = text_row_box_height(size_f, lines, height)
     let spare = height - line - (lines - 1).to_f64() * line_height
     let valign = pjson_get_str(source, "valign") ?? "center"
     let vfactor = if valign == "top" { 0.0 } else if valign == "bottom" { 1.0 } else { 0.5 }
@@ -41,7 +99,20 @@ priv fn proj_typo_layout(source: PJson, row: PJson, rect: PJson) -> PJson fails 
     let left = (pjson_as_f64(ink_v[0]) ?? 0.0) + pen; let up = (pjson_as_f64(ink_v[1]) ?? 0.0) + baseline
     let h = pjson_as_f64(ink_v[3]) ?? 0.0
     let filtered = pjson_has(row, "glyph_rest")
-    let ow = proj_typo_py_max0(advance - width); let ot = proj_typo_py_max0(y - up); let ob = proj_typo_py_max0(up + h - y - height)
+    let top_raw = y - up
+    let bot_raw = up + h - y - height
+    // Plain text renders through a native TextRun of height `run_h` centered on each row
+    // and clipped to the outer rect; outline text (glyph_rest) draws triangles directly
+    // and is bounded only by the outer clip rect.
+    if !filtered {
+        let run_h = text_run_box_height(size_f)
+        let (run_top, run_bot) = text_run_vertical_overflow(row, run_h, ascent, descent)
+        if run_top > top_raw { top_raw = run_top }
+        if run_bot > bot_raw { bot_raw = run_bot }
+    }
+    let ow = proj_typo_py_max0(advance - width)
+    let ot = proj_typo_py_max0(top_raw)
+    let ob = proj_typo_py_max0(bot_raw)
     let oe: Vec<PJsonEntry> = []
     pjson_obj_push(mut oe, "width", proj_typo_overflow_value(ow, filtered))
     pjson_obj_push(mut oe, "top", proj_typo_overflow_value(ot, filtered))

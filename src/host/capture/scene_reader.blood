@@ -145,16 +145,18 @@ priv fn SceneReader.render<Rig: Painter>(
     let spec = reader.spec
     let total = total_frames_for(scene.duration_ns, spec.fps)
     if frame >= total { fail err(ErrorKind.Cli, "source frame $frame outside [0,$total)") }
-    let samples = match blur.mode {
-        .Fixed { samples } => samples
-        .Auto => {
-            let probe = AdaptiveProbe.new(scene.tl, spec)
-            choose_adaptive_samples_host(scene, spec, frame, total, reader.window.window, mut probe)
+    let (samples, eval_ready) = if blur_needs_probe(blur, spec) {
+        let probe = AdaptiveProbe.new(scene.tl, spec)
+        resolve_frame_samples_eval_host(scene, spec, blur, frame, frame_to_ns(frame, spec.fps), total, reader.window.window, mut reader.eval, mut probe)
+    } else {
+        match blur.mode {
+            .Fixed { samples } => (samples, false)
+            .Auto => (SubSamples(1u8), false)
         }
     }
     // Even an identical request owes this caller its own pixels.
     let prev_hash: Option<FrameHash> = .None
-    let req = FrameRenderSpec { output: spec, frame, n_sub: samples, blur }
+    let req = FrameRenderSpec { output: spec, frame, n_sub: samples, blur, eval_ready }
     let _ = render_frame_gpu(scene, req, mut reader.window, mut reader.eval, mut reader.post, mut prev_hash)?
 }
 

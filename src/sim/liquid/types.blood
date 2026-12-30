@@ -87,8 +87,8 @@ pub struct LiquidConfig {
 /// `C_p` (1/s) for the `u`, `v`, and `w` velocity components.
 @derive(Copy)
 pub struct ApicParticle {
-    pub pos: V3
-    pub vel: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub position: V3
+    pub velocity: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
     pub c_x: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
     pub c_y: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
     pub c_z: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
@@ -120,8 +120,8 @@ pub struct LiquidCollider {
     /// Caller-chosen identifier reported back in `LiquidImpulse.collider_id`.
     pub id: u32 = 0
     pub shape: LiquidShape = .Sphere { radius: 0.05 }
-    pub pos: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
-    pub rot: RigidQuat = RigidQuat {}
+    pub position: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub rotation: RigidQuat = RigidQuat {}
     pub linear_vel: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
     pub angular_vel: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
     /// Tangential velocity damping in `[0, 1]` on particle contact (`0` = free-slip).
@@ -135,7 +135,7 @@ pub struct LiquidImpulse {
     pub collider_id: u32
     /// Integrated pressure force `sum p * (1 - w_f) * A * dt * n` (N*s).
     pub linear_impulse: V3
-    /// Integrated torque about `collider.pos` (N*m*s).
+    /// Integrated torque about `collider.position` (N*m*s).
     pub angular_impulse: V3
 }
 
@@ -189,6 +189,8 @@ pub struct LiquidWorld {
     priv has_grid_state: bool
     priv parts: Vec<ApicParticle>
     priv colliders: Vec<LiquidCollider>
+    priv prev_colliders: Vec<LiquidCollider> = []
+    priv target_colliders: Vec<LiquidCollider> = []
     priv impulse_log: Vec<LiquidImpulse>
     // Staggered MAC face velocities and weights.
     priv u: Vec<f32>
@@ -229,6 +231,66 @@ pub struct LiquidWorld {
     priv pcg_s: Vec<f64>
     priv pcg_q: Vec<f64>
     priv precon: Vec<f64>
+    // Lazily sized scratch buffers reused across substeps (zero steady-state allocs).
+    priv scratch: LiquidScratch = LiquidScratch {}
+}
+
+/// Reusable per-substep scratch buffers for `LiquidWorld`.
+priv struct LiquidScratch {
+    priv phi_adv: Vec<f32> = []
+    priv u_adv: Vec<f32> = []
+    priv v_adv: Vec<f32> = []
+    priv w_adv: Vec<f32> = []
+    priv s0: Vec<f32> = []
+    priv s1: Vec<f32> = []
+    priv kappa: Vec<f32> = []
+    priv frozen: Vec<u8> = []
+    priv neg: Vec<u8> = []
+    priv counts: Vec<u32> = []
+    priv parts: Vec<ApicParticle> = []
+    priv normals: Vec<V3> = []
+    priv f_refs: Vec<ViscFaceRef> = []
+    priv f_delta: Vec<f64> = []
+    priv f_norm: Vec<V3> = []
+    priv tension_sys: ViscSystem = ViscSystem { n_dof: 0, base_diag: [], diag: [], rhs: [], x0: [], pairs: [], quads: [] }
+    priv visc_fl: Vec<f64> = []
+    priv visc_mu: Vec<f64> = []
+    priv visc_u_ref: Vec<ViscFaceRef> = []
+    priv visc_v_ref: Vec<ViscFaceRef> = []
+    priv visc_w_ref: Vec<ViscFaceRef> = []
+    priv visc_sys: ViscSystem = ViscSystem { n_dof: 0, base_diag: [], diag: [], rhs: [], x0: [], pairs: [], quads: [] }
+}
+
+priv fn liquid_ensure_f32(mut buf: Vec<f32>, len: u64) {
+    if buf.len() < len { buf = Vec.filled<f32>(len, 0.0) }
+}
+
+priv fn liquid_fill_f32(mut buf: Vec<f32>, len: u64, val: f32) {
+    if buf.len() < len {
+        buf = Vec.filled<f32>(len, val)
+    } else {
+        for i in 0..len { buf[i] = val }
+    }
+}
+
+priv fn liquid_ensure_u8(mut buf: Vec<u8>, len: u64) {
+    if buf.len() < len { buf = Vec.filled<u8>(len, 0) }
+}
+
+priv fn liquid_fill_u8(mut buf: Vec<u8>, len: u64, val: u8) {
+    if buf.len() < len {
+        buf = Vec.filled<u8>(len, val)
+    } else {
+        for i in 0..len { buf[i] = val }
+    }
+}
+
+priv fn liquid_fill_u32(mut buf: Vec<u32>, len: u64, val: u32) {
+    if buf.len() < len {
+        buf = Vec.filled<u32>(len, val)
+    } else {
+        for i in 0..len { buf[i] = val }
+    }
 }
 
 @inline
@@ -409,6 +471,8 @@ pub fn LiquidWorld.new(config: LiquidConfig) -> LiquidWorld {
 /// Append a static or moving collider and return its slot index for `set_collider`.
 pub fn LiquidWorld.push_collider(mut world: LiquidWorld, collider: LiquidCollider) -> u32 {
     let slot = world.colliders.len().to_u32()
+    world.prev_colliders.push(collider.clone())
+    world.target_colliders.push(collider.clone())
     world.colliders.push(collider.clone())
     slot
 }
@@ -417,6 +481,7 @@ pub fn LiquidWorld.push_collider(mut world: LiquidWorld, collider: LiquidCollide
 pub fn LiquidWorld.set_collider(mut world: LiquidWorld, slot: u32, collider: LiquidCollider) {
     let idx = slot.to_u64()
     if idx < world.colliders.len() {
+        if !colstep_liquid_shape_same_kind(world.prev_colliders[idx].shape, collider.shape) { world.prev_colliders[idx] = collider.clone() }
         world.colliders[idx] = collider.clone()
     }
 }
@@ -424,8 +489,8 @@ pub fn LiquidWorld.set_collider(mut world: LiquidWorld, slot: u32, collider: Liq
 /// Append a single `ApicParticle` if finite, outside solids, and below `max_particles`.
 pub fn LiquidWorld.push_particle(mut world: LiquidWorld, p: ApicParticle) {
     if world.parts.len() >= world.cfg.max_particles { return }
-    if !vector_finite(p.pos) || !vector_finite(p.vel) { return }
-    if liquid_point_in_solid(world, p.pos) { return }
+    if !vector_finite(p.position) || !vector_finite(p.velocity) { return }
+    if liquid_point_in_solid(world, p.position) { return }
     let m = if p.mass > 1.0e-4 && std.f32.is_finite(p.mass) { p.mass } else { 1.0 }
     world.parts.push(ApicParticle { mass: m, ..p })
 }
@@ -457,7 +522,7 @@ pub fn LiquidWorld.push_box(mut world: LiquidWorld, min: V3, max: V3, vel: V3) {
                 if px < lo.x || px > up.x { continue }
                 let pos = v3(px, py, pz)
                 if !liquid_point_in_solid(world, pos) {
-                    world.parts.push(ApicParticle { pos, vel })
+                    world.parts.push(ApicParticle { position: pos, velocity: vel })
                 }
             }
         }
@@ -490,7 +555,7 @@ pub fn LiquidWorld.push_sphere(mut world: LiquidWorld, center: V3, radius: f32, 
                 if world.parts.len() >= world.cfg.max_particles { return }
                 let pos = v3(o.x + (i.to_f32() + 0.5) * step, py, pz)
                 if pos.distance_sq(center) <= r2 && !liquid_point_in_solid(world, pos) {
-                    world.parts.push(ApicParticle { pos, vel })
+                    world.parts.push(ApicParticle { position: pos, velocity: vel })
                 }
             }
         }
@@ -526,7 +591,7 @@ pub fn LiquidWorld.push_cylinder(mut world: LiquidWorld, base: V3, radius: f32, 
                 let dx_c = px - base.x
                 let pos = v3(px, py, pz)
                 if dx_c * dx_c + dz * dz <= r2 && !liquid_point_in_solid(world, pos) {
-                    world.parts.push(ApicParticle { pos, vel })
+                    world.parts.push(ApicParticle { position: pos, velocity: vel })
                 }
             }
         }
@@ -535,13 +600,22 @@ pub fn LiquidWorld.push_cylinder(mut world: LiquidWorld, base: V3, radius: f32, 
 
 /// Emit a cylindrical pouring-stream slug for duration `dt` (s).
 pub fn LiquidWorld.emit_jet(mut world: LiquidWorld, jet: LiquidJet, dt: f32) {
-    if !(jet.radius > 0.0) || !(jet.speed > 0.0) || !(dt > 0.0) { return }
+    if !(jet.radius > 0.0) || !std.f32.is_finite(jet.radius) || !(jet.speed > 0.0) || !std.f32.is_finite(jet.speed)
+        || !(dt > 0.0) || !std.f32.is_finite(dt) || !vector_finite(jet.origin) || world.parts.len() >= world.cfg.max_particles { return }
+    let ppa = world.cfg.particles_per_axis.to_u64()
+    let step = world.dx / ppa.to_f32()
+    let slug_len = jet.speed * dt
+    if !(step > 0.0) || !std.f32.is_finite(step) || !std.f32.is_finite(slug_len) { return }
     let dir = vector_unit_or(jet.direction, v3(0.0, -1.0, 0.0))
     let (t1, t2) = tangent_basis(dir)
-    let step = world.dx / world.cfg.particles_per_axis.to_f32()
-    let slug_len = jet.speed * dt
-    let slices = std.num.max<u64>(std.f32.ceil(slug_len / step).to_u64(), 1)
-    let rad_n = std.num.max<i64>(std.f32.ceil(jet.radius / step).to_i64(), 1)
+    let max_rad = std.num.clamp<u64>(std.num.max<u64>(world.nx, std.num.max<u64>(world.ny, world.nz)) * ppa, 1, 128)
+    let raw_rad = jet.radius.to_f64() / step.to_f64()
+    let rad_u = if !std.f64.is_finite(raw_rad) || raw_rad >= max_rad.to_f64() { max_rad } else { std.num.clamp<u64>(std.f32.ceil(jet.radius / step).to_u64(), 1, max_rad) }
+    let side = 2 * rad_u + 1
+    let max_slices = std.num.min<u64>((world.nx + world.ny + world.nz) * ppa, std.num.max<u64>(1_048_576 / (side * side), 1))
+    let raw_sl = slug_len.to_f64() / step.to_f64()
+    let slices = if !std.f64.is_finite(raw_sl) || raw_sl >= max_slices.to_f64() { max_slices } else { std.num.clamp<u64>(std.f32.ceil(slug_len / step).to_u64(), 1, max_slices) }
+    let rad_n = rad_u.to_i64()
     let jit = clamp_f32(jet.jitter, 0.0, 0.45) * step
     let vel = dir.mul(jet.speed)
     let r2 = jet.radius * jet.radius
@@ -559,8 +633,8 @@ pub fn LiquidWorld.emit_jet(mut world: LiquidWorld, jet: LiquidJet, dt: f32) {
                 let oz = iz.to_f32() * step + jz
                 if ox * ox + oz * oz <= r2 {
                     let pos = jet.origin.add(dir.mul(along + ja)).add(t1.mul(ox)).add(t2.mul(oz))
-                    if !liquid_point_in_solid(world, pos) {
-                        world.parts.push(ApicParticle { pos, vel })
+                    if vector_finite(pos) && !liquid_point_in_solid(world, pos) {
+                        world.parts.push(ApicParticle { position: pos, velocity: vel })
                     }
                 }
                 ix += 1
@@ -581,8 +655,8 @@ pub fn LiquidWorld.export_positions_velocities(world: LiquidWorld) -> (Vec<V3>, 
     let pos = Vec.with_capacity<V3>(n)
     let vel = Vec.with_capacity<V3>(n)
     for i in 0..n {
-        pos.push(world.parts[i].pos)
-        vel.push(world.parts[i].vel)
+        pos.push(world.parts[i].position)
+        vel.push(world.parts[i].velocity)
     }
     (pos, vel)
 }
@@ -598,7 +672,7 @@ pub fn LiquidWorld.to_surface_particles(world: LiquidWorld, radius: f32) -> Vec<
     for i in 0..n {
         let p = world.parts[i]
         let rp = if p.mass == 1.0 { r } else { r * std.f64.pow(p.mass.to_f64(), 1.0 / 3.0).to_f32() }
-        out.push(LiquidParticle { pos: p.pos, vel: p.vel, radius: rp })
+        out.push(LiquidParticle { position: p.position, velocity: p.velocity, radius: rp })
     }
     out
 }

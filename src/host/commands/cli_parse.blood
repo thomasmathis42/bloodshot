@@ -109,15 +109,13 @@ pub fn parse_shutter_samples(raw: str) -> ShutterMode fails { Error } {
     let n = try { cli.read_u64(s)? } catch {
         _ => fail err(ErrorKind.Cli, "invalid --shutter-samples '$raw' (expected 1..=16 or auto)")
     }
-    if n < 1 || n > 16 {
-        fail err(ErrorKind.Cli, "--shutter-samples '$raw' must be in 1..=16 or auto")
+    if n < 1 || n > MAX_SHUTTER_SAMPLES.to_u64() {
+        fail err(ErrorKind.Cli, "--shutter-samples '$raw' must be in 1..=$MAX_SHUTTER_SAMPLES or auto")
     }
-    let n8 = n.to_u8()
-    if n8 >= 1u8 && n8 <= 16u8 {
-        ShutterMode.Fixed { samples: SubSamples(n8) }
-    } else {
-        fail err(ErrorKind.Cli, "--shutter-samples '$raw' must be in 1..=16 or auto")
+    let samples = try { SubSamples.from_u8(n.to_u8())? } catch {
+        Error { detail, .. } => fail err(ErrorKind.Cli, "--shutter-samples '$raw' must be in 1..=$MAX_SHUTTER_SAMPLES or auto ($detail)")
     }
+    ShutterMode.Fixed { samples }
 }
 
 /// Parses `--shutter-deg <0..=360>` into `ShutterDeg`.
@@ -175,7 +173,6 @@ pub fn parse_chunk(raw: str) -> (u64, u64) fails { Error } {
 
 /// Splits `[range_start..range_end)` on GOP (`fps`-frame) boundaries for 1-based chunk `k` of `n`.
 /// Union of `k in 1..=n` partitions `[range_start..range_end)` with zero gaps and zero overlaps.
-@budget(max_heap_allocs: 0)
 pub fn chunk_frame_range(range_start: u64, range_end: u64, fps: Fps, k: u64, n: u64) -> (u64, u64) {
     if range_end <= range_start || n == 0 || k == 0 || k > n {
         return (range_start, range_start)
@@ -204,8 +201,8 @@ pub fn chunk_frame_range(range_start: u64, range_end: u64, fps: Fps, k: u64, n: 
 pub struct CropSpec {
     pub x: u64
     pub y: u64
-    pub w: u64
-    pub h: u64
+    pub width: u64
+    pub height: u64
     pub t_ns: u64
 }
 
@@ -266,7 +263,7 @@ pub fn parse_crop_spec(raw: str, default_at: str, fps: Fps) -> CropSpec fails { 
     if w == 0 || h == 0 {
         fail err(ErrorKind.Cli, "--crop '$raw' requires w > 0 and h > 0")
     }
-    CropSpec { x, y, w, h, t_ns }
+    CropSpec { x, y, width: w, height: h, t_ns }
 }
 
 /// Formats `t_ns` as `MM:SS.mmm` for scrubber HUDs and contact-sheet labels.

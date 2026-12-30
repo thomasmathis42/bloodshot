@@ -4,25 +4,30 @@
 // layer, which erases fine grain and leaves steps in dark ramps.
 //
 // `BsCanvas.deep` turns it on, per frame. It carries layers, groups, mattes, effects, adjustments,
-// scene-linear plates (Scene3D/EXR), the shutter and CinemaGrade. MacroLens keeps the 8-bit canvas.
+// scene-linear plates (Scene3D/EXR), MacroLens, the shutter and CinemaGrade.
 //
 // Compiled with: -std=c23 -fobjc-arc -Wall -Wextra -Werror
 
 #import "canvas_internal.h"
+#import "../vendor/ui/mac/ui_abi.h"
+#import <IOSurface/IOSurface.h>
 
 #include <math.h>
+#include <pthread.h>
 
 // Past this line only a BLOODSHOT_EXPORT function is visible outside the linked image (err_shared.h).
 #pragma GCC visibility push(hidden)
 
-enum { FILM_LOAD, FILM_SUM, FILM_BGRA, FILM_420, FILM_444, FILM_KERNELS };
+enum { FILM_LOAD, FILM_SUM, FILM_BGRA, FILM_420, FILM_444, FILM_LINEARIZE, FILM_PLATE, FILM_RGB48, FILM_KERNELS };
 
 // Serialized by the canvas lock.
 static id<MTLComputePipelineState> film_pipeline(unsigned kernel, char *err, size_t cap) {
     static const char k_msl[] = {
 #embed "shaders/canvas_film.metal.inc"
     };
-    static NSString *const names[FILM_KERNELS] = { @"film_load", @"film_sum", @"film_bgra", @"film_420", @"film_444" };
+    static NSString *const names[FILM_KERNELS] = {
+        @"film_load", @"film_sum", @"film_bgra", @"film_420", @"film_444", @"film_linearize", @"film_plate", @"film_rgb48"
+    };
     static id<MTLComputePipelineState> pipes[FILM_KERNELS];
     static NSString *source;
     if (!source) source = [bs_metal_msl_common() stringByAppendingString:bs_embed_msl(k_msl, sizeof(k_msl))];
@@ -35,6 +40,8 @@ static bool film_pass(id<MTLCommandBuffer> cb, unsigned kernel, id<MTLTexture> s
     id<MTLComputePipelineState> pipe = film_pipeline(kernel, err, cap);
     id<MTLComputeCommandEncoder> ce = pipe ? bs_metal_compute(cb, "float canvas", err, cap) : nil;
     if (!ce) return false;
+    if (kernel == FILM_LOAD && src.buffer)
+        [ce memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
     [ce setComputePipelineState:pipe];
     [ce setTexture:src atIndex:0];
     [ce setTexture:dst atIndex:1];
@@ -44,8 +51,8 @@ static bool film_pass(id<MTLCommandBuffer> cb, unsigned kernel, id<MTLTexture> s
 }
 
 bool bs_film_prepare(BsCanvas *cv, char *err, size_t cap) {
-    if (cv->tails & ~BS_TAIL_CINEMA) {
-        bs_err_set(err, cap, "the float canvas does not carry a lens");
+    if (cv->tails & ~(BS_TAIL_LENS | BS_TAIL_CINEMA)) {
+        bs_err_set(err, cap, "unsupported tail pass on the float canvas");
         return false;
     }
     cv->film_graded = false;
@@ -72,7 +79,9 @@ static bool film_decode(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTextu
     }
     u.origin[0] = (uint32_t)region.origin.x;
     u.origin[1] = (uint32_t)region.origin.y;
-    id<MTLTexture> codes = [src newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm];
+    id<MTLTexture> codes = src.pixelFormat == MTLPixelFormatBGRA8Unorm
+        ? src
+        : [src newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm];
     if (!codes) {
         bs_err_set(err, cap, "failed viewing an 8-bit raster's codes");
         return false;
@@ -81,11 +90,154 @@ static bool film_decode(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTextu
 }
 
 bool bs_film_load(BsCanvas *cv, id<MTLCommandBuffer> cb, id<MTLTexture> src, char *err, size_t cap) {
+    if (src == cv->film) return true;
+    if (src.pixelFormat == MTLPixelFormatRGBA16Float) {
+        if (src.width != cv->width || src.height != cv->height) {
+            bs_err_set(err, cap, "float base plate size mismatch");
+            return false;
+        }
+        id<MTLBlitCommandEncoder> blit = bs_metal_blit(cb, "float canvas base plate", err, cap);
+        if (!blit) return false;
+        [blit copyFromTexture:src toTexture:cv->film];
+        [blit endEncoding];
+        return true;
+    }
+    if (src == cv->frame.srgb) src = cv->frame.unorm;
     return film_decode(cb, src, cv->film, MTLRegionMake2D(0, 0, cv->width, cv->height), err, cap);
 }
 
 bool bs_film_layer(BsCanvas *cv, id<MTLCommandBuffer> cb, id<MTLTexture> src, char *err, size_t cap) {
     return film_decode(cb, src, cv->film_layer, cv->ly_copy_reg, err, cap);
+}
+
+// Linear, premultiplied RGBA16Float video plates bound for the active deep canvas frame.
+// Guarded by bs_cv_mu; cleared in bloodshot_canvas_begin.
+static id<MTLTexture> g_video_bound_tex[UI_MAX_EXTERNAL];
+
+bool bs_canvas_deep_active(void) {
+    pthread_mutex_lock(&bs_cv_mu);
+    const bool active = g_cv.deep_active;
+    pthread_mutex_unlock(&bs_cv_mu);
+    return active;
+}
+
+void bs_film_video_clear_bound(void) {
+    for (size_t i = 0; i < UI_MAX_EXTERNAL; ++i) g_video_bound_tex[i] = nil;
+}
+
+void bs_film_video_set_bound(uint32_t slot, id<MTLTexture> tex) {
+    if (!slot || slot > UI_MAX_EXTERNAL) return;
+    pthread_mutex_lock(&bs_cv_mu);
+    g_video_bound_tex[slot - 1u] = tex;
+    pthread_mutex_unlock(&bs_cv_mu);
+}
+
+id<MTLTexture> bs_film_video_bound_tex(uint32_t slot) {
+    if (!slot || slot > UI_MAX_EXTERNAL) return nil;
+    return g_video_bound_tex[slot - 1u];
+}
+
+static bool film_video_is_bound_locked(__unsafe_unretained id<MTLTexture> tex) {
+    for (size_t i = 0; i < UI_MAX_EXTERNAL; ++i) {
+        __unsafe_unretained id<MTLTexture> bound = g_video_bound_tex[i];
+        if (bound == tex) return true;
+    }
+    return false;
+}
+
+// Reuses a ring slot only when it matches, is absent from g_video_bound_tex, and is solely owned
+// by the ring (retain count 1: no in-flight command buffer or pkg/ui external retain).
+// Lock order: caller's @synchronized(reader) -> bs_cv_mu.
+static id<MTLTexture> film_video_acquire_dst(id<MTLDevice> dev, uint32_t w, uint32_t h,
+                                             id<MTLTexture> __strong *ring, uint32_t ring_len,
+                                             uint32_t *ring_next) {
+    const MTLPixelFormat fmt = MTLPixelFormatRGBA16Float;
+    const MTLTextureUsage usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    const bool pooled = ring && ring_len && ring_next;
+    if (pooled) {
+        const uint32_t start = *ring_next % ring_len;
+        pthread_mutex_lock(&bs_cv_mu);
+        for (uint32_t k = 0; k < ring_len; ++k) {
+            const uint32_t i = (start + k) % ring_len;
+            // __unsafe_unretained avoids an ARC retain inflating CFGetRetainCount.
+            __unsafe_unretained id<MTLTexture> cand = ring[i];
+            if (!cand || cand.device != dev || cand.pixelFormat != fmt ||
+                cand.width != w || cand.height != h || (cand.usage & usage) != usage) continue;
+            if (film_video_is_bound_locked(cand)) continue;
+            if (CFGetRetainCount((__bridge CFTypeRef)cand) != 1) continue;
+            id<MTLTexture> hit = ring[i];
+            pthread_mutex_unlock(&bs_cv_mu);
+            *ring_next = (i + 1u) % ring_len;
+            return hit;
+        }
+        pthread_mutex_unlock(&bs_cv_mu);
+    }
+    id<MTLTexture> fresh = bs_metal_texture(fmt, w, h, usage, 1u);
+    if (fresh && pooled) {
+        const uint32_t start = *ring_next % ring_len;
+        uint32_t slot = start;
+        for (uint32_t k = 0; k < ring_len; ++k) {
+            const uint32_t i = (start + k) % ring_len;
+            if (!ring[i]) { slot = i; break; }
+        }
+        ring[slot] = fresh;
+        *ring_next = (slot + 1u) % ring_len;
+    }
+    return fresh;
+}
+
+id<MTLTexture> bs_film_video_linearize(CVPixelBufferRef pixels, uint32_t flags,
+                                       id<MTLTexture> __strong *ring, uint32_t ring_len,
+                                       uint32_t *ring_next, char *err, size_t cap) {
+    id<MTLDevice> dev = bs_metal_device();
+    IOSurfaceRef surf = pixels ? CVPixelBufferGetIOSurface(pixels) : NULL;
+    if (!dev || !surf || CVPixelBufferGetPixelFormatType(pixels) != kCVPixelFormatType_64RGBALE) {
+        bs_err_set(err, cap, "expected an IOSurface-backed 64RGBALE video frame");
+        return nil;
+    }
+    const size_t w = CVPixelBufferGetWidth(pixels), h = CVPixelBufferGetHeight(pixels);
+    if (!w || !h || w > 16384u || h > 16384u) {
+        bs_err_set(err, cap, "deep video frame dimensions out of range");
+        return nil;
+    }
+    pthread_mutex_lock(&bs_cv_mu);
+    id<MTLComputePipelineState> pipe = film_pipeline(FILM_LINEARIZE, err, cap);
+    pthread_mutex_unlock(&bs_cv_mu);
+    if (!pipe) return nil;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Unorm
+                                                                                width:w height:h mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead;
+    td.storageMode = MTLStorageModeShared;
+    id<MTLTexture> src = [dev newTextureWithDescriptor:td iosurface:surf plane:0];
+    id<MTLTexture> dst = src ? film_video_acquire_dst(dev, (uint32_t)w, (uint32_t)h, ring, ring_len, ring_next) : nil;
+    if (!dst) {
+        bs_err_set(err, cap, "failed allocating RGBA16Float video plate texture");
+        return nil;
+    }
+    id<MTLCommandBuffer> cb = [bs_metal_queue() commandBuffer];
+    id<MTLComputeCommandEncoder> ce = cb ? bs_metal_compute(cb, "deep video linearize", err, cap) : nil;
+    if (!ce) return nil;
+    [ce setComputePipelineState:pipe];
+    [ce setTexture:src atIndex:0];
+    [ce setTexture:dst atIndex:1];
+    [ce setBytes:&flags length:sizeof(flags) atIndex:0];
+    if (!bs_metal_dispatch(ce, w, h)) return nil;
+    // Finish before returning: pkg/ui's fallback path samples `dst` on its own queue.
+    return bs_metal_finish(cb, "deep video linearize failed", err, cap) ? dst : nil;
+}
+
+bool bs_film_sample_plate(const BsCanvas *cv, id<MTLCommandBuffer> cb, id<MTLTexture> src,
+                          id<MTLTexture> dst, const ImageInst *image, char *err, size_t cap) {
+    struct {
+        float rect[4], clip[4], uv[4], tint[4], inv_scale, pad[3];
+    } u = {
+        .rect = { image->rect[0], image->rect[1], image->rect[2], image->rect[3] },
+        .clip = { image->clip[0], image->clip[1], image->clip[2], image->clip[3] },
+        .uv = { image->uv[0], image->uv[1], image->uv[2], image->uv[3] },
+        .tint = { (float)image->tint[0], (float)image->tint[1], (float)image->tint[2], (float)image->tint[3] },
+        .inv_scale = 1.0f / cv->scale,
+    };
+    return film_pass(cb, FILM_PLATE, src, dst, nil, &u, sizeof(u), cv->width, cv->height, err, cap);
 }
 
 id<MTLTexture> bs_film_finished(const BsCanvas *cv) {
@@ -107,6 +259,12 @@ static bool film_output(BsCanvas *cv, id<MTLCommandBuffer> cb, id<MTLTexture> sr
         const uint32_t straight = av->straight_alpha;
         return film_pass(cb, FILM_444, src, av->dst, nil, &straight, sizeof(straight), w, h, err, cap);
     }
+    case BS_OUT_RGB48:
+        if (!av->signal) {
+            bs_err_set(err, cap, "missing RGB48 signal texture for the float canvas");
+            return false;
+        }
+        return film_pass(cb, FILM_RGB48, src, av->signal, nil, NULL, 0u, w, h, err, cap);
     case BS_OUT_BGRA8: break;
     }
     // A child composition is laid on its parent as premultiplied ink. Any other reader may divide
@@ -115,7 +273,18 @@ static bool film_output(BsCanvas *cv, id<MTLCommandBuffer> cb, id<MTLTexture> sr
     return film_pass(cb, FILM_BGRA, src, av->dst ?: cv->frame.unorm, nil, &premultiplied, sizeof(premultiplied), w, h, err, cap);
 }
 
-bool bs_film_tails(BsCanvas *cv, id<MTLCommandBuffer> cb, char *err, size_t cap) {
+bool bs_film_tails(BsCanvas *cv, id<MTLCommandBuffer> cb, id<MTLTexture> hud, char *err, size_t cap) {
+    if ((cv->tails & BS_TAIL_LENS) != 0u) {
+        // All layers are done, so film_layer is free; swap so cv->film holds the linear lensed
+        // picture and film_layer stays free for CinemaGrade without aliasing or extra allocation.
+        if (!bs_lens_encode_tex(cb, cv->film, hud, cv->film_layer, cv->width, cv->height,
+                                cv->lens_params, false, NULL, cv->blur_flags, err, cap)) {
+            return false;
+        }
+        id<MTLTexture> tmp = cv->film;
+        cv->film = cv->film_layer;
+        cv->film_layer = tmp;
+    }
     if (cv->linear) {
         id<MTLTexture> plate = cv->exposure.plate.tex;
         id<MTLTexture> ink = cv->film;

@@ -51,6 +51,7 @@ enum {
 
 // Draw in UI order on a fresh, transparent target. Geometry is borrowed only until return.
 struct QuadInst;
+struct ImageInst;
 struct TriInst;
 enum { BS_UI_OVERLAY = 4 }; // ui.QUAD_OVERLAY, also used by triangles
 bool bs_batch_raster(id<MTLCommandBuffer> cb, id<MTLTexture> target,
@@ -75,6 +76,7 @@ enum {
     BS_BLUR_LAST = 2u,    // ends it: resolve to sRGB
     BS_BLUR_DITHER = 4u,  // motion-masked TPDF dither on resolve
     BS_CANVAS_DEEP = 8u,  // any frame, blurred or not: composite in floats (canvas_film_mac.m)
+    BS_CANVAS_TRACE_2X = 16u, // only the Scene3D plate runs at twice the output dimensions
 };
 
 // ShaderStamp's kernel source (shader_stamps_mac.m), one constant string.
@@ -137,7 +139,8 @@ bool bs_ink_encode_buf(
 );
 
 // A custom-shader stamp (KIND 7, src/gpu/shader.blood) packs as two rects: a head carrying the
-// rect, time, alpha, the compiled pipeline handle, the camera zoom and the under flag (slots 0..9,
+// rect, time, alpha, the compiled pipeline handle, the camera zoom and flags (slot 9: bit 0 under,
+// bit 1 OIDN denoise; slots 0..9,
 // then params 0..5 in slots 10..15), and a payload rect (KIND 8 in slot 0, params 6..15 in slots
 // 1..10). `bs_custom_present` is true when `rects` holds a live head; `bs_custom_encode_buf`
 // runs each one on `cb` over `img_buf`. ShaderStamp calls both (shader_mac.m).
@@ -145,6 +148,7 @@ bool bs_custom_present(const float *rects, uint32_t count);
 typedef struct {
     float rects[BS_SH_MAX_RECTS * BS_SH_STRIDE];
     uint32_t count;
+    bool denoise;
 } BsLinearStamps;
 void bs_custom_split_linear(float *rects, uint32_t *count, BsLinearStamps *base, BsLinearStamps *post);
 typedef struct {
@@ -226,17 +230,38 @@ typedef struct {
 // Where a finished frame goes: planes over the encoder's own memory, in the layout it takes.
 typedef struct {
     id<MTLTexture> dst, chroma;    // chroma only for a two-plane layout
+    id<MTLTexture> signal;         // interleaved R16Unorm RGB48LE target for BS_OUT_RGB48
     id<MTLBuffer> yuv_buf;         // tightly packed planar YUV420P for the FFmpeg pipe
     uint32_t yuv_w, yuv_h, yuv_frame;
     BsOutput output;
     bool straight_alpha;
 } BsAvTarget;
 
+// Per-frame staged Scene3D input digests (SHA-256) captured under bs_cv_mu before
+// canvas_encode runs. Cleared by canvas_begin and each Scene3D upload.
+typedef struct {
+    bool ready, was_viewer, has_history;
+    bool has_reveal, has_spheres, has_mat_ext, has_mediums;
+    uint64_t bank_gen, groom_gen, maps_gen;
+    uint8_t scene[32], reveal[32], spheres[32], mat_ext[32], mediums[32];
+} BsScene3DInput;
+
+// 1-entry hold-cache tag for BsCanvas.exposure.plate (no extra GPU allocation).
+// Valid only while exposure.plate holds the exact completed output of the last
+// eligible bs_trace_render call on this canvas.
+typedef struct {
+    bool valid;
+    uint32_t width, height;
+    uint64_t format, bpr, device_ptr, device_reg;
+    uint8_t key[32];
+} BsScene3DCache;
+
 typedef struct {
     // The frame, from canvas_begin and canvas_arm_base.
     BsAvTarget av;                 // av.dst nil: the frame stays on the canvas
     uint64_t av_handle;
     bool deep;                     // the picture so far is `film`, not `frame`
+    bool deep_active;              // true only between canvas_begin(deep) and end_frame
     bool blur_on;
     float blur_weight;
     uint32_t blur_flags;           // BS_BLUR_*
@@ -264,13 +289,15 @@ typedef struct {
     BsLayerMesh mesh;
     // Size-keyed textures, kept across frames.
     BsTrace trace;
+    BsScene3DInput trace_input;
+    BsScene3DCache trace_cache;
     BsCards cards;
     uint64_t exr_handle, exr_picture;
     float exr_gain;
     BsExposure exposure;           // optional scene-linear background and title integral
     BsExposure backdrop;           // camera misses behind Scene3D, independent of indirect light
     id<MTLTexture> primary;        // RG32F, only for post-Scene3D stamps
-    bool linear, linear_receipt, negative_ready, film_ready, film_graded;
+    bool linear, linear_receipt, av_linear_receipt, negative_ready, film_ready, film_graded;
     BsDualTex frame;               // the picture so far
     BsDualTex alt;                 // the next pass's output, swapped with `frame`
     BsDualTex layer;               // a layer with its own ShaderStamps
@@ -309,8 +336,20 @@ bool bs_isolation_select(BsCanvas *cv, uint32_t group, id<MTLCommandBuffer> cb, 
 bool bs_film_prepare(BsCanvas *cv, char *err, size_t cap);
 bool bs_film_load(BsCanvas *cv, id<MTLCommandBuffer> cb, id<MTLTexture> src, char *err, size_t cap);
 bool bs_film_layer(BsCanvas *cv, id<MTLCommandBuffer> cb, id<MTLTexture> src, char *err, size_t cap);
-bool bs_film_tails(BsCanvas *cv, id<MTLCommandBuffer> cb, char *err, size_t cap);
+bool bs_film_tails(BsCanvas *cv, id<MTLCommandBuffer> cb, id<MTLTexture> hud, char *err, size_t cap);
 id<MTLTexture> bs_film_finished(const BsCanvas *cv);
+enum { BS_FILM_VIDEO_PREMUL = 1u, BS_FILM_VIDEO_LINEAR = 2u, BS_FILM_VIDEO_ALPHA = 4u, BS_FILM_VIDEO_BT709 = 8u };
+bool bs_canvas_deep_active(void);
+void bs_film_video_clear_bound(void);
+void bs_film_video_set_bound(uint32_t slot, id<MTLTexture> tex);
+id<MTLTexture> bs_film_video_bound_tex(uint32_t slot);
+// When `ring` is non-NULL (caller holds the reader lock), reuses an exclusively owned, unbound
+// matching slot or stores a fresh texture in `ring`, advancing `*ring_next` past the chosen slot.
+id<MTLTexture> bs_film_video_linearize(CVPixelBufferRef pixels, uint32_t flags,
+                                       id<MTLTexture> __strong *ring, uint32_t ring_len,
+                                       uint32_t *ring_next, char *err, size_t cap);
+bool bs_film_sample_plate(const BsCanvas *cv, id<MTLCommandBuffer> cb, id<MTLTexture> src,
+                          id<MTLTexture> dst, const struct ImageInst *image, char *err, size_t cap);
 void bs_exr_plate_clear_bound(void);
 id<MTLTexture> bs_exr_plate_bound_tex(uint32_t slot);
 bool bs_exr_plate_expose(id<MTLCommandBuffer> cb, BsExposure *e, uint64_t handle, uint64_t picture,
@@ -365,6 +404,8 @@ typedef struct {
     float params[BS_LP_COUNT];
 } BsLensCache;
 
+// Encodes `MacroLens` onto `cb`, writing sRGB BGRA8 texels into `dst_unorm` (or unquantized,
+// unclamped linear RGBA when `dst_unorm` is RGBA16Float/RGBA32Float, for the float canvas).
 bool bs_lens_encode_tex(
     id<MTLCommandBuffer> cb,
     id<MTLTexture> src_srgb,
@@ -474,7 +515,14 @@ typedef struct {
     uint32_t cinema_seed;
 } BsCanvasBaseSpec;
 
+void bs_cv_scene3d_cache_invalidate(BsCanvas *cv);
+bool bs_cv_scene3d_cache_key(const BsCanvas *cv, bool has_backdrop, bool mutates_plate,
+                             uint32_t w, uint32_t h, uint8_t out_key[32]);
+bool bs_cv_scene3d_cache_hit(const BsCanvas *cv, const uint8_t key[32], uint32_t w, uint32_t h);
+void bs_cv_scene3d_cache_store(BsCanvas *cv, const uint8_t key[32], uint32_t w, uint32_t h);
 bool bs_cv_encode_flush(id<MTLCommandBuffer> cb, uint32_t mode, id<MTLTexture> src);
+bool bs_cv_encode_tails(id<MTLCommandBuffer> cb, id<MTLTexture> base, id<MTLTexture> hud);
+bool bs_cv_verify_linear_receipt(const BsDualTex *t, uint32_t w, uint32_t h);
 bool bs_cv_completed_locked(void);
 void bs_cv_end_frame_locked(bool ok);
 void bs_canvas_post_pass(void *ctx, void *mtl_device, void *mtl_cmd_buf, void *mtl_target_tex,
@@ -482,12 +530,15 @@ void bs_canvas_post_pass(void *ctx, void *mtl_device, void *mtl_cmd_buf, void *m
 
 id<MTLCommandBuffer> bs_cv_take_batch_locked(void);
 bool bs_cv_submit_locked(void);
+bool bs_cv_try_empty_scene3d_base_locked(void);
+bool bs_cv_try_deep_video_sync_locked(const struct QuadInst *quads, uint64_t nq, const struct ImageInst *image);
 void bs_cv_discard_locked(void);
 void bs_cv_reset_replay(bool release);
 void bs_cv_replay_owner(uint64_t host, uint32_t width, uint32_t height, uint32_t tails);
 
 // The native 4x renderer has its own handle table, independent of WindowShell.
 bool bs_canvas_4x_bind_video(uint64_t handle, uint64_t slot, CVPixelBufferRef pixels, uint32_t flags);
+bool bs_canvas_4x_bind_texture(uint64_t handle, uint64_t slot, id<MTLTexture> tex, uint32_t flags);
 
 // Stages a fresh IOSurface-backed pixel buffer from `av_handle`'s pool as the next frame and
 // yields its planes as writable textures, so the canvas renders into VideoToolbox memory. False,
@@ -504,6 +555,10 @@ bool bs_av_encode_yuv420p(id<MTLCommandBuffer> cb, id<MTLTexture> src_unorm, id<
                           char *err_buf, size_t err_cap);
 bool bs_yuv420_stage(uint64_t handle, BsAvTarget *target);
 bool bs_yuv420_mark(uint64_t handle, bool ok);
+
+// Seeds (verify=false, alpha 0) or checks (verify=true, alpha 255) the four corner pixels of a
+// staged opaque 1-mip BGRA8 AVAssetWriter pixel buffer to catch a missed or partial linear resolve.
+bool bs_av_linear_receipt(uint64_t av_handle, uint32_t w, uint32_t h, bool verify, char *err_buf, size_t err_cap);
 
 // Marks `av_handle`'s staged pixel buffer captured (`ok`) or drops it.
 void bs_av_mark_captured(uint64_t av_handle, bool ok);

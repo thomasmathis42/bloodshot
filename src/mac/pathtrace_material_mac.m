@@ -25,6 +25,109 @@ static bool bs_mat_fail(char *reason, size_t cap, const char *fmt, ...) {
     return false;
 }
 
+static inline float bs_nz(float x) { return x == 0.0f ? 0.0f : x; }
+static inline simd_float4 bs_nz4(simd_float4 v) {
+    return simd_make_float4(bs_nz(v.x), bs_nz(v.y), bs_nz(v.z), bs_nz(v.w));
+}
+
+BsPlumeExt bs_plume_ext_default(void) {
+    return (BsPlumeExt){
+        .meta   = simd_make_float4(0.0f, 0.0f, 0.0f, 0.0f),
+        .shape0 = simd_make_float4(0.0f, 0.0f, 0.0f, 1.0f),
+        .shape1 = simd_make_float4(0.0f, 0.044f, 0.0f, 0.0f),
+        .shape2 = simd_make_float4(0.0f, 1.0f, 0.0f, 0.0f),
+        .shape3 = simd_make_float4(1.0f, 0.0f, 1.0f, 1.0f),
+        .shape4 = simd_make_float4(0.0f, 0.0f, 0.0f, 0.0f),
+        .look0  = simd_make_float4(0.0f, 0.5f, 1.0f, 0.0f),
+        .look1  = simd_make_float4(0.0f, 1.0f, 1.0f, 1.0f),
+        .look2  = simd_make_float4(0.0f, 0.0f, 0.0f, 0.0f),
+        .look3  = simd_make_float4(1.0f, 1.0f, 0.0f, 1.0f),
+        .look4  = simd_make_float4(1.0f, 1.0f, 1.0f, 0.0f),
+    };
+}
+
+bool bs_plume_ext_validate(const BsObject *o, BsPlumeExt *out, char *reason, size_t cap) {
+    const float *raw = (const float *)o;
+    for (int j = 0; j < BS_DRAW_WORDS; ++j) {
+        if (!isfinite(raw[j]))
+            return bs_mat_fail(reason, cap, "non-finite plume extension slot %d", j);
+    }
+    if (raw[BS_PEXT_VERSION] != (float)BS_PLUME_EXT_VERSION)
+        return bs_mat_fail(reason, cap, "unsupported plume extension version=%g", raw[BS_PEXT_VERSION]);
+    if (raw[BS_PEXT_RESERVED_46] != 0.0f)
+        return bs_mat_fail(reason, cap, "plume extension reserved slot 46 must be 0");
+    static const struct { uint8_t slot; float lo, hi; const char *name; } ranges[] = {
+        { BS_PEXT_SOURCE_NOISE,           0.0f,   1.0f,  "shape.source_noise" },
+        { BS_PEXT_PUFF_FREQ_HZ,          -1.0f,  20.0f,  "shape.puff_freq_hz" },
+        { BS_PEXT_PREMIX,                 0.0f,   1.0f,  "shape.premix" },
+        { BS_PEXT_BUOYANCY,              -2.0f,  10.0f,  "shape.buoyancy" },
+        { BS_PEXT_SMOKE_WEIGHT,           0.0f,   5.0f,  "shape.smoke_weight" },
+        { BS_PEXT_DISSIPATION,            0.0f,  10.0f,  "shape.dissipation" },
+        { BS_PEXT_EVAPORATION,            0.0f,   5.0f,  "shape.evaporation" },
+        { BS_PEXT_DISTURBANCE,            0.0f,   2.0f,  "shape.disturbance" },
+        { BS_PEXT_SHREDDING,              0.0f,   2.0f,  "shape.shredding" },
+        { BS_PEXT_VORTICITY,              0.0f,   3.0f,  "shape.vorticity" },
+        { BS_PEXT_BAROCLINIC,             0.0f,   2.0f,  "shape.baroclinic" },
+        { BS_PEXT_FLAME_LIFESPAN_S,       0.0f,  10.0f,  "shape.flame_lifespan_s" },
+        { BS_PEXT_COOLING_RATE,           0.0f,  10.0f,  "shape.cooling_rate" },
+        { BS_PEXT_RAD_COOLING,            0.0f,   5.0f,  "shape.rad_cooling" },
+        { BS_PEXT_SOOT_YIELD,             0.0f,   5.0f,  "shape.soot_yield" },
+        { BS_PEXT_CURL_SCALE,             0.0f,   2.0f,  "shape.curl_scale" },
+        { BS_PEXT_REST_PERIOD_S,          0.0f,   4.0f,  "shape.rest_period_s" },
+        { BS_PEXT_COLD_BUOYANCY,         -2.0f,   5.0f,  "shape.cold_buoyancy" },
+        { BS_PEXT_DETAIL_AMP,             0.0f,   2.0f,  "look.detail_amp" },
+        { BS_PEXT_DETAIL_SCALE,           0.1f,   8.0f,  "look.detail_scale" },
+        { BS_PEXT_STRAIN_MAX,             0.0f,  12.0f,  "look.strain_max" },
+        { BS_PEXT_DENSITY_TOE,            0.0f,   0.95f, "look.density_toe" },
+        { BS_PEXT_DENSITY_GAMMA,          0.2f,   4.0f,  "look.density_gamma" },
+        { BS_PEXT_SHADOW_DENSITY,         0.05f,  8.0f,  "look.shadow_density" },
+        { BS_PEXT_ANISOTROPY_BACK,       -0.95f,  0.0f,  "look.anisotropy_back" },
+        { BS_PEXT_BACK_WEIGHT,            0.0f,   1.0f,  "look.back_weight" },
+        { BS_PEXT_MULTI_SCATTER,          0.0f,   2.0f,  "look.multi_scatter" },
+        { BS_PEXT_EMIT_TOE,               0.0f,   0.95f, "look.emit_toe" },
+        { BS_PEXT_EMIT_GAMMA,             0.2f,   4.0f,  "look.emit_gamma" },
+        { BS_PEXT_SOOT_MASK_FIRE,         0.0f,   1.0f,  "look.soot_mask_fire" },
+        { BS_PEXT_FIRE_SCATTER_SCALE,     0.0f,   4.0f,  "look.fire_scatter_scale" },
+        { BS_PEXT_FIRE_SCATTER_TIGHTNESS, 0.2f,   8.0f,  "look.fire_scatter_tightness" },
+        { BS_PEXT_LIGHT_SCALE,            0.0f,  16.0f,  "look.light_scale" },
+        { BS_PEXT_CORE_WEIGHT,            0.0f,   2.0f,  "look.core_weight" },
+        { BS_PEXT_SOOT_ALPHA,             0.0f,   3.0f,  "look.soot_alpha" },
+    };
+    for (size_t i = 0; i < sizeof(ranges) / sizeof(ranges[0]); ++i) {
+        float v = raw[ranges[i].slot];
+        if (!bs_in(v, ranges[i].lo, ranges[i].hi))
+            return bs_mat_fail(reason, cap, "plume %s=%g out of [%g, %g]",
+                               ranges[i].name, v, ranges[i].lo, ranges[i].hi);
+    }
+    if (!bs_integer(raw[BS_PEXT_DETAIL], 0.0f, (float)BS_PLUME_DETAIL_MAX))
+        return bs_mat_fail(reason, cap, "plume look.detail=%g out of integer [0, %d]",
+                           raw[BS_PEXT_DETAIL], BS_PLUME_DETAIL_MAX);
+    float dToe = raw[BS_PEXT_DENSITY_TOE], dCeil = raw[BS_PEXT_DENSITY_CEIL];
+    if (!(dCeil > 0.0f && dCeil <= 4.0f && dCeil > dToe))
+        return bs_mat_fail(reason, cap, "plume look.density_ceil=%g must be in (0, 4] and > density_toe=%g",
+                           dCeil, dToe);
+    float eToe = raw[BS_PEXT_EMIT_TOE], eCeil = raw[BS_PEXT_EMIT_CEIL];
+    if (!(eCeil > 0.0f && eCeil <= 2.0f && eCeil > eToe))
+        return bs_mat_fail(reason, cap, "plume look.emit_ceil=%g must be in (0, 2] and > emit_toe=%g",
+                           eCeil, eToe);
+    if (out) {
+        *out = (BsPlumeExt){
+            .meta   = simd_make_float4(1.0f, (float)BS_PLUME_EXT_VERSION, 0.0f, 0.0f),
+            .shape0 = bs_nz4(o->maps),
+            .shape1 = bs_nz4(o->cone),
+            .shape2 = bs_nz4(o->lamp),
+            .shape3 = bs_nz4(o->media),
+            .shape4 = simd_make_float4(bs_nz(o->pbr.x), bs_nz(o->pbr.y), 0.0f, 0.0f),
+            .look0  = bs_nz4(o->scatter),
+            .look1  = bs_nz4(o->fuzz),
+            .look2  = bs_nz4(o->surface),
+            .look3  = bs_nz4(o->aux_maps),
+            .look4  = bs_nz4(o->spec_tint),
+        };
+    }
+    return true;
+}
+
 bool bs_material_validate(const BsObject *o, char *reason, size_t cap) {
     const float kind = o->finish.w;
     if (!bs_integer(kind, BS_DRAW_KIND_MIN, BS_DRAW_KIND_MAX))
@@ -37,6 +140,8 @@ bool bs_material_validate(const BsObject *o, char *reason, size_t cap) {
     if (!bs_integer(o->closeY.w, 0, 5))
         return bs_mat_fail(reason, cap, "reflection_set=%g out of integer [0, 5]", o->closeY.w);
     if (kind == BS_DRAW_CRYO) return bs_cryo_validate(o, reason, cap);
+    if (kind == BS_DRAW_PLUME && o->detail.x == BS_PLUME_EXT)
+        return bs_plume_ext_validate(o, NULL, reason, cap);
     if (kind == -8) {
         if (!bs_in(o->cone.y, 0, 1))
             return bs_mat_fail(reason, cap, "mist folds=%g out of [0, 1]", o->cone.y);
@@ -64,12 +169,8 @@ bool bs_material_validate(const BsObject *o, char *reason, size_t cap) {
                 "subsurface cannot combine with full dielectric transmission (ior=%g, transmission=%g)", o->medium.w, o->lamp.w);
         if (o->lamp.z > 0)
             return bs_mat_fail(reason, cap, "subsurface cannot combine with diffuse_transmission");
-        if (o->emit.w > 0)
+        if (o->emit.w >= 1.0f && !(o->pbr.x > 0) && !(o->pbr.z > 0))
             return bs_mat_fail(reason, cap, "subsurface cannot combine with metallic=%g", o->emit.w);
-        if (o->pbr.x > 0)
-            return bs_mat_fail(reason, cap, "subsurface cannot combine with metallic_roughness_map");
-        if (o->pbr.z > 0)
-            return bs_mat_fail(reason, cap, "subsurface cannot combine with metallic_map");
         if (o->x.w > 0)
             return bs_mat_fail(reason, cap, "subsurface cannot combine with wetness=%g", o->x.w);
     }
@@ -90,8 +191,8 @@ bool bs_material_validate(const BsObject *o, char *reason, size_t cap) {
     if (!bs_ge0(o->film.z))
         return bs_mat_fail(reason, cap, "film_sigma_nm=%g must be >= 0", o->film.z);
     if (kind == 0) {
-        if (!bs_integer(o->origin.w, 0, 1023))
-            return bs_mat_fail(reason, cap, "shadow_group/camera_visible/transparent_shadows tag=%g out of integer [0, 1023]", o->origin.w);
+        if (!bs_integer(o->origin.w, 0, 8191))
+            return bs_mat_fail(reason, cap, "shadow_group/camera_visible/transparent_shadows/light_group tag=%g out of integer [0, 8191] (light_group must be 0..7)", o->origin.w);
         if (!bs_in(o->lamp.x, 0, 1))
             return bs_mat_fail(reason, cap, "print_mix=%g out of [0, 1]", o->lamp.x);
         if (!bs_in(o->lamp.y, 0, 1))
@@ -162,8 +263,13 @@ bool bs_material_validate(const BsObject *o, char *reason, size_t cap) {
             return bs_mat_fail(reason, cap,
                 "point_light cone inner_cos=%g, outer_cos=%g must satisfy outer_cos < inner_cos <= 1", o->cone.x, o->cone.y);
     }
+    if ((kind == BS_DRAW_SOFTBOX || kind == BS_DRAW_STUDIO_LIGHT ||
+         kind == BS_DRAW_DIFFUSER || kind == BS_DRAW_SILK) && !bs_integer(o->cone.w, 0, 255))
+        return bs_mat_fail(reason, cap, "panel_light ignore=%g out of integer [0, 255]", o->cone.w);
     if (kind == 6 && !(o->cone.x > 0 && o->cone.x <= 1))
         return bs_mat_fail(reason, cap, "directional cos(radius)=%g out of (0, 1]", o->cone.x);
+    if ((kind > 0 || kind == BS_DRAW_BOUNCE_CARD) && !bs_integer(o->origin.w, 0, 8191))
+        return bs_mat_fail(reason, cap, "light_group tag=%g out of integer [0, 8191] (light_group must be 0..7)", o->origin.w);
     if (!(fabsf(o->optic.x) <= 1))
         return bs_mat_fail(reason, cap, "anisotropy=%g out of [-1, 1]", o->optic.x);
     if (!(o->optic.y >= 0 && o->optic.y <= 1))
@@ -260,78 +366,36 @@ void bs_trace_mat_ext_clear(BsTrace *frame) {
     frame->matExt.weatherUnion = 0;
     frame->matExt.maxMediumId = 0;
     frame->matExt.hasPriority = false;
+    frame->matExt.woven = false;
+    frame->matExt.hasSheer = false;
 }
 
-void bs_trace_mediums_clear(BsTrace *frame) {
-    if (!frame) return;
-    frame->mediums.buf = nil;
-    frame->mediums.count = 0;
-}
-
-static bool medium_finite_nonneg3(const float v[3]) {
-    return isfinite(v[0]) && isfinite(v[1]) && isfinite(v[2]) &&
-           v[0] >= 0.f && v[1] >= 0.f && v[2] >= 0.f;
-}
-
-bool bs_trace_mediums_parse(const uint32_t *mediums, uint64_t nwords,
-                            BsTrace *frame, char *err, size_t cap) {
-    bs_trace_mediums_clear(frame);
-    if (!frame) return bs_trace_err(err, cap, "invalid Scene3D Medium3D target");
-    if (nwords > 0 && !mediums) return bs_trace_err(err, cap, "invalid Scene3D Medium3D slice");
-    if (nwords == 0) return true;
-    if ((nwords % BS_MEDIUM_WORDS) != 0)
-        return bs_trace_err(err, cap, "invalid Scene3D Medium3D record stride");
-    const uint64_t count64 = nwords / BS_MEDIUM_WORDS;
-    if (count64 > BS_MEDIUM_MAX_COUNT)
-        return bs_trace_err(err, cap, "oversized Scene3D Medium3D side-table");
-    const uint32_t mcount = (uint32_t)count64;
-    const BsMedium3D *src = (const BsMedium3D *)mediums;
-    for (uint32_t i = 0; i < mcount; ++i) {
-        const BsMedium3D *m = &src[i];
-        if (!isfinite(m->center[0]) || !isfinite(m->center[1]) || !isfinite(m->center[2]))
-            return bs_trace_err(err, cap, "non-finite Scene3D Medium3D center");
-        if (!isfinite(m->half_extent[0]) || !isfinite(m->half_extent[1]) || !isfinite(m->half_extent[2]) ||
-            m->half_extent[0] <= 0.f || m->half_extent[1] <= 0.f || m->half_extent[2] <= 0.f)
-            return bs_trace_err(err, cap, "invalid Scene3D Medium3D half_extent");
-        if (!isfinite(m->majorant) || m->majorant <= 0.f ||
-            !isfinite(m->sigma_s_scale) || m->sigma_s_scale < 0.f ||
-            !isfinite(m->emit_scale) || m->emit_scale < 0.f ||
-            !medium_finite_nonneg3(m->sigma_a_base) ||
-            !medium_finite_nonneg3(m->sigma_a_scale) ||
-            !medium_finite_nonneg3(m->emit_color))
-            return bs_trace_err(err, cap, "invalid Scene3D Medium3D optical coefficient");
-        if (!isfinite(m->phase_g) || m->phase_g < -0.99f || m->phase_g > 0.99f)
-            return bs_trace_err(err, cap, "Scene3D Medium3D phase_g out of [-0.99, 0.99]");
-        if (!isfinite(m->skin_frost) || m->skin_frost < 0.f || m->skin_frost > 1.f)
-            return bs_trace_err(err, cap, "Scene3D Medium3D skin_frost out of [0, 1]");
-        if (m->vol_slot == 0u || m->vol_slot > BS_MAP_MAX_COUNT)
-            return bs_trace_err(err, cap, "invalid Scene3D Medium3D volume index");
-        if (m->max_steps == 0u || m->max_steps > BS_MEDIUM_MAX_STEPS ||
-            m->max_scatters > BS_MEDIUM_MAX_SCATTERS)
-            return bs_trace_err(err, cap, "Scene3D Medium3D step or scatter cap out of range");
-        if (m->flags != 0u)
-            return bs_trace_err(err, cap, "Scene3D Medium3D reserved flags nonzero");
+// Fold each draw's MatExt identity into its material fingerprint so
+// SVGF, temporal merge and ReSTIR never bleed across differently masked instances.
+static void apply_mat_ext_labels(BsTrace *frame, const uint32_t *extOfDraw,
+                                 uint32_t drawCount, const BsMatExt *recs) {
+    if (!frame->objects || frame->count == 0 || drawCount == 0) return;
+    BsObject *objects = (BsObject *)frame->objects.contents;
+    for (NSUInteger i = 0; i < frame->count; ++i) {
+        BsObject *o = &objects[i];
+        const uint32_t ord = o->label.x;
+        if (ord < drawCount && extOfDraw[ord] > 0u) {
+            const uint32_t extId = extOfDraw[ord];
+            o->label.y = bs_material_id_ext((const float *)o, extId, &recs[extId - 1u]);
+        }
     }
-    const NSUInteger totalBytes = (NSUInteger)((BS_MEDIUM_HEADER_WORDS + nwords) * sizeof(uint32_t));
-    id<MTLBuffer> buf = bs_trace_shared(NULL, totalBytes);
-    if (!buf) return bs_trace_err(err, cap, "Scene3D Medium3D buffer allocation failed");
-    uint32_t *hdr = (uint32_t *)buf.contents;
-    hdr[0] = mcount;
-    hdr[1] = 0u;
-    hdr[2] = 0u;
-    hdr[3] = 0u;
-    BsMedium3D *dst = (BsMedium3D *)(hdr + BS_MEDIUM_HEADER_WORDS);
-    memcpy(dst, src, (size_t)nwords * sizeof(uint32_t));
-    for (uint32_t i = 0; i < mcount; ++i) {
-        uint32_t slot = 0u;
-        if (!bs_maps_upload_vol3d(src[i].vol_slot, &slot, err, cap)) return false;
-        dst[i].vol_slot = slot;
+}
+
+void bs_trace_side_tables_share(BsTrace *dst, const BsTrace *src) {
+    dst->matExt = src->matExt;
+    dst->mediums = src->mediums;
+    if (src->mediums.active || src->matExt.hasPriority || src->matExt.hasSheer) dst->studioMIS = false;
+    if (src->matExt.buf && src->matExt.extCount > 0u && src->matExt.drawCount > 0u) {
+        const uint32_t *tbl = (const uint32_t *)src->matExt.buf.contents;
+        const uint32_t *extOfDraw = tbl + BS_MAT_EXT_HEADER_WORDS;
+        const BsMatExt *recs = (const BsMatExt *)(tbl + tbl[2]);
+        apply_mat_ext_labels(dst, extOfDraw, src->matExt.drawCount, recs);
     }
-    frame->mediums.buf = buf;
-    frame->mediums.count = mcount;
-    // Studio MIS assumes empty air between panels and optical shells (no open-air Vol3D).
-    frame->studioMIS = false;
-    return true;
 }
 
 bool bs_trace_mat_ext_parse(const uint32_t *exts, uint64_t nexts,
@@ -357,7 +421,7 @@ bool bs_trace_mat_ext_parse(const uint32_t *exts, uint64_t nexts,
 
     const BsMatExt *recs = (const BsMatExt *)exts;
     uint32_t presentUnion = 0, weatherUnion = 0, maxMediumId = 0;
-    bool hasPriority = false;
+    bool hasPriority = false, woven = false, hasSheer = false;
     for (uint32_t i = 0; i < extCount; ++i) {
         const BsMatExt *e = &recs[i];
         if ((e->present_bits & ~(uint32_t)BS_MAT_EXT_PRESENT_MASK) != 0u)
@@ -394,6 +458,14 @@ bool bs_trace_mat_ext_parse(const uint32_t *exts, uint64_t nexts,
             return bs_trace_err(err, cap, "Scene3D MatExt weathering scale must be > 0");
         if (e->weather_params[3] > 0.f && !(e->streak_scale > 0.f))
             return bs_trace_err(err, cap, "Scene3D MatExt weathering streak_scale must be > 0");
+        if (!bs_mask_ref_valid(e->weave_warp))
+            return bs_trace_err(err, cap, "invalid Scene3D Weave warp mask");
+        if (!bs_in(e->weft_anisotropy, 0, 1) || !bs_in(e->specular_aa, 0, 1))
+            return bs_trace_err(err, cap, "Scene3D MatExt weft_anisotropy or specular_aa out of [0, 1]");
+        if (!bs_mat_ext_cloth_valid(e))
+            return bs_trace_err(err, cap, "Scene3D MatExt reserved cloth bits set");
+        woven |= e->weave_warp != 0u;
+        hasSheer |= (e->sheer & BS_MAT_EXT_SHEER_COVER_MASK) != 0u;
         weatherUnion |= wantWeather;
         if (e->medium_id > maxMediumId) maxMediumId = e->medium_id;
         uint32_t actual = 0;
@@ -433,19 +505,7 @@ bool bs_trace_mat_ext_parse(const uint32_t *exts, uint64_t nexts,
     if (drawCount > 0) memcpy(dst + BS_MAT_EXT_HEADER_WORDS, extOfDraw, (size_t)drawCount * sizeof(uint32_t));
     memcpy(dst + extOffWords, exts, (size_t)nexts * sizeof(uint32_t));
 
-    // Fold each draw's MatExt identity into its material fingerprint so
-    // SVGF and ReSTIR never bleed across differently masked instances.
-    if (frame->objects && frame->count > 0 && drawCount > 0) {
-        BsObject *objects = (BsObject *)frame->objects.contents;
-        for (NSUInteger i = 0; i < frame->count; ++i) {
-            BsObject *o = &objects[i];
-            const uint32_t ord = o->label.x;
-            if (ord < drawCount && extOfDraw[ord] > 0u) {
-                const uint32_t extId = extOfDraw[ord];
-                o->label.y = bs_material_id_ext((const float *)o, extId, &recs[extId - 1u]);
-            }
-        }
-    }
+    apply_mat_ext_labels(frame, extOfDraw, drawCount, recs);
 
     frame->matExt.buf = buf;
     frame->matExt.extCount = extCount;
@@ -454,7 +514,9 @@ bool bs_trace_mat_ext_parse(const uint32_t *exts, uint64_t nexts,
     frame->matExt.weatherUnion = weatherUnion;
     frame->matExt.maxMediumId = maxMediumId;
     frame->matExt.hasPriority = hasPriority;
-    if (hasPriority) frame->studioMIS = false;
+    frame->matExt.woven = woven;
+    frame->matExt.hasSheer = hasSheer;
+    if (hasPriority || hasSheer) frame->studioMIS = false;
     return true;
 }
 

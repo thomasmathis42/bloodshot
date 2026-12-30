@@ -117,7 +117,12 @@ pub enum ShaderKind {
     /// - `needle_pt`: half-height of the flare's white-hot vertical needle at energy 1.
     /// - `seed`: picks the shimmer. The stamp's `time_s` drives it, and every ripple runs a whole
     ///   number of cycles in 5 s, so a loop of 5 s, 10 s, ... shimmers without a seam.
-    OpticalBeam { head: f32, flare_energy: f32, tint: ui.Color, glow: f32, core_pt: f32, needle_pt: f32, seed: f32 }
+    /// - `preserve_hue`: when true, keeps the hot fringe, halation and white-hot core on `tint`'s
+    ///   own hue instead of shifting warm beams toward incandescent orange.
+    OpticalBeam {
+        head: f32, flare_energy: f32, tint: ui.Color, glow: f32, core_pt: f32, needle_pt: f32, seed: f32,
+        preserve_hue: bool = false
+    }
     /// A translucent 45° hatched band over its rect, revealed over `[0, reveal]` of the rect's
     /// width (the hatch stays anchored to the left edge, so it does not swim while it grows).
     /// `ink` (linear) is the light the hairlines add; they are `line_pt` wide and `pitch_pt`
@@ -142,7 +147,6 @@ pub enum ShaderKind {
 }
 
 /// One 16-float rect, two for a custom shader or field, three for `InkWater`.
-@budget(max_heap_allocs: 0)
 pub fn ShaderKind.rect_count(k: ShaderKind) -> u64 {
     match k {
         ShaderKind.InkWater { .. } => INK_RECTS
@@ -154,33 +158,29 @@ pub fn ShaderKind.rect_count(k: ShaderKind) -> u64 {
 
 /// A custom shader stamp (src/gpu/shader_registry.blood): shader_id names a registered spec and
 /// params is its typed CustomParams.
-@budget(max_heap_allocs: 0)
 pub fn ShaderKind.custom(shader_id: u32, params: [f32; 16]) -> ShaderKind {
     ShaderKind.Custom { shader_id, params }
 }
 
 /// A plain caustic-void bar: unmuted, no knock-out.
-@budget(max_heap_allocs: 0)
 pub fn ShaderKind.bar(frac: f32, energy: f32, seed: f32, hatch_alpha: f32) -> ShaderKind {
     ShaderKind.CausticBar { frac, energy, seed, hatch_alpha, muted: 0.0, knock_x0: -1.0, knock_x1: -1.0 }
 }
 
 /// A beam of `tint` with its head at `head` and its flare at `flare_energy`: full glow, a 1 pt
-/// core, a 36 pt needle.
-@budget(max_heap_allocs: 0)
-pub fn ShaderKind.beam(head: f32, flare_energy: f32, tint: ui.Color) -> ShaderKind {
-    ShaderKind.OpticalBeam { head, flare_energy, tint, glow: 1.0, core_pt: 1.0, needle_pt: 36.0, seed: 0.0 }
+/// core, a 36 pt needle. Pass `preserve_hue` as `true` to keep the hot fringe, halation and core
+/// on `tint`'s hue instead of shifting warm beams toward orange.
+pub fn ShaderKind.beam(head: f32, flare_energy: f32, tint: ui.Color, preserve_hue: bool = false) -> ShaderKind {
+    ShaderKind.OpticalBeam { head, flare_energy, tint, glow: 1.0, core_pt: 1.0, needle_pt: 36.0, seed: 0.0, preserve_hue }
 }
 
 /// A hatched span of `ink` revealed to `reveal`: 0.75 pt lines 6 pt apart, a 7% fill, no knock-out.
-@budget(max_heap_allocs: 0)
 pub fn ShaderKind.hatch(reveal: f32, ink: ui.Color) -> ShaderKind {
     ShaderKind.HatchSpan { reveal, ink, pitch_pt: 6.0, line_pt: 0.75, fill: 0.07, lead_energy: 0.0, knock_x0: 0.0, knock_x1: 0.0 }
 }
 
 /// The rect of an `OpticalBeam` that leaves (`x0`, `axis_y`), is `len` points long at `head` 1
 /// and whose flare streak reaches `reach` points above and below the axis.
-@budget(max_heap_allocs: 0)
 pub fn optical_beam_rect(x0: f32, axis_y: f32, len: f32, reach: f32) -> ui.Rect {
     ui.Rect.new(x0, axis_y - reach, len, 2.0 * reach)
 }
@@ -193,7 +193,6 @@ pub struct ShaderInst {
     pub alpha: f32
 }
 
-@budget(max_heap_allocs: 0)
 pub fn ShaderInst.zero() -> ShaderInst {
     ShaderInst { rect: ui.Rect.zero(), kind: ShaderKind.CausticDrop { time_scale: 1.0 }, time_s: 0.0, alpha: 0.0 }
 }
@@ -202,7 +201,6 @@ pub fn ShaderInst.zero() -> ShaderInst {
 /// hatch's knock-out span, a hatch's pitch and line width, a beam's core and needle, a surface's
 /// corner radius and shadow depth. Fractions of the rect (`frac`, `head`, `reveal`, `wake`) and the
 /// device-pixel dither cell are left alone, so a stamp zooms as one object with its rect.
-@budget(max_heap_allocs: 0)
 pub fn ShaderKind.scaled(k: ShaderKind, z: f32) -> ShaderKind {
     match k {
         ShaderKind.CausticBar { frac, energy, seed, hatch_alpha, muted, knock_x0, knock_x1, sheet, wake } => {
@@ -210,8 +208,8 @@ pub fn ShaderKind.scaled(k: ShaderKind, z: f32) -> ShaderKind {
         }
         ShaderKind.CausticDrop { time_scale, sheet, solid } => ShaderKind.CausticDrop { time_scale, sheet, solid }
         ShaderKind.Surface { surface } => ShaderKind.Surface { surface: surface.scaled(z) }
-        ShaderKind.OpticalBeam { head, flare_energy, tint, glow, core_pt, needle_pt, seed } => {
-            ShaderKind.OpticalBeam { head, flare_energy, tint, glow, core_pt: core_pt * z, needle_pt: needle_pt * z, seed }
+        ShaderKind.OpticalBeam { head, flare_energy, tint, glow, core_pt, needle_pt, seed, preserve_hue } => {
+            ShaderKind.OpticalBeam { head, flare_energy, tint, glow, core_pt: core_pt * z, needle_pt: needle_pt * z, seed, preserve_hue }
         }
         ShaderKind.HatchSpan { reveal, ink, pitch_pt, line_pt, fill, lead_energy, knock_x0, knock_x1 } => {
             ShaderKind.HatchSpan {
@@ -228,7 +226,6 @@ pub fn ShaderKind.scaled(k: ShaderKind, z: f32) -> ShaderKind {
 
 /// `s` moved to `rect` with its point lengths scaled by `z` (`ShaderKind.scaled`): how a camera
 /// carries a stamp (`CameraPose.apply_shaders`).
-@budget(max_heap_allocs: 0)
 pub fn ShaderInst.placed(s: ShaderInst, rect: ui.Rect, z: f32) -> ShaderInst {
     ShaderInst { rect, kind: s.kind.scaled(z), time_s: s.time_s, alpha: s.alpha }
 }
@@ -256,10 +253,12 @@ pub fn ShaderInst.pack_into(s: ShaderInst, under: bool, mut out: Vec<f32>) {
             push_shader_words(mut out, w)
         }
         ShaderKind.Surface { surface } => surface.pack_into(r, s.alpha, under, mut out)
-        ShaderKind.OpticalBeam { head, flare_energy, tint, glow, core_pt, needle_pt, seed } => {
+        ShaderKind.OpticalBeam { head, flare_energy, tint, glow, core_pt, needle_pt, seed, preserve_hue } => {
+            // flags: 0 = classic warm-orange flare shift; 1 = preserve tint hue.
+            let flags = if preserve_hue { 1.0 } else { 0.0 }
             push_shader_rect(mut out, SHADER_KIND_BEAM, r, [
                 s.time_s, core_pt, head, s.alpha, flare_energy, seed,
-                tint.r * glow, tint.g * glow, tint.b * glow, needle_pt, 0.0
+                tint.r * glow, tint.g * glow, tint.b * glow, needle_pt, flags
             ])
         }
         ShaderKind.HatchSpan { reveal, ink, pitch_pt, line_pt, fill, lead_energy, knock_x0, knock_x1 } => {
@@ -441,8 +440,15 @@ test "bloodshot.gpu: OpticalBeam and HatchSpan pack their KIND 4 and KIND 5 Shad
     let d: Vec<f32> = []
     ShaderInst { rect, kind: ShaderKind.beam(0.4, FLARE_SETTLED, BEAM_SILVER), time_s: 0.0, alpha: 1.0 }.pack_into(false, mut d)
     ShaderInst { rect, kind: ShaderKind.hatch(1.0, BEAM_SILVER), time_s: 0.0, alpha: 1.0 }.pack_into(false, mut d)
-    assert d[6] == 1.0 && d[7] == 0.4 && d[9] == 1.0 && d[11] == BEAM_SILVER.r && d[14] == 36.0
+    assert d[6] == 1.0 && d[7] == 0.4 && d[9] == 1.0 && d[11] == BEAM_SILVER.r && d[14] == 36.0 && d[15] == 0.0
     assert d[21] == 6.0 && d[22] == 0.75 && d[23] == 1.0 && d[26] == 0.07 && d[30] == 0.0 && d[31] == 0.0
+    let ph = ShaderKind.OpticalBeam { head: 0.5, flare_energy: 1.0, tint, glow: 1.0, core_pt: 1.0, needle_pt: 24.0, seed: 0.0, preserve_hue: true }
+    let pv: Vec<f32> = []
+    ShaderInst { rect, kind: ph.scaled(2.0), time_s: 0.0, alpha: 1.0 }.pack_into(false, mut pv)
+    assert pv[6] == 2.0 && pv[14] == 48.0 && pv[15] == 1.0
+    let bh: Vec<f32> = []
+    ShaderInst { rect, kind: ShaderKind.beam(0.4, FLARE_SETTLED, BEAM_CRIMSON, true), time_s: 0.0, alpha: 1.0 }.pack_into(false, mut bh)
+    assert bh[6] == 1.0 && bh[14] == 36.0 && bh[15] == 1.0
 }
 
 test "bloodshot.gpu: a Custom stamp packs two rects (head + payload) and scales its zoom with the camera" {

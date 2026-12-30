@@ -83,16 +83,21 @@ test "bloodshot.gpu: buffer(2) snapshot enables race-free full-width horizontal 
         let packed: Vec<f32> = []
         let none: [LayerInst; 0] = []
         let shaders: Vec<ShaderInst> = []
-        let zero_p = distortion_wave_params(0.5, 0.5, 0.4, 0.14, 0.0, 20.0, 1.0, 12.0, 1.0, 1.0, 1.0, 0.5, 0.5, 1.0, 0.0, 1.0)
+        let zero_p = DistortionWave {
+            origin_x_norm: 0.5, origin_y_norm: 0.5, radius_norm: 0.4, band_width: 0.14,
+            strength: 0.0, refract_px: 20.0, dispersion: 1.0, blur_px: 12.0,
+            tint_r: 1.0, tint_g: 1.0, tint_b: 1.0, tint_strength: 0.5,
+            speckle: 0.5, light_mode: 1.0, corner_r_norm: 0.0, seed: 1.0,
+        }.params()
         shaders.push(ShaderInst { rect: ui.Rect.new(0.0, 0.0, w.to_f32(), h.to_f32()),
             kind: ShaderKind.custom(CUSTOM_SHADER_DISTORTION_WAVE, zero_p.raw()), time_s: 0.5, alpha: 1.0 })
         let mb: [u8] = std.buf.slice_mut<u8>(mut b, 0, w * h * 4)
-        bloodshot.shader_apply_pass(shaders, LayerPass.All, none, mut packed, mut mb, w.to_u32(), h.to_u32(), 1.0)?
+        bloodshot.shader_apply_pass(shaders, none, bloodshot.ShaderPassSpec { width: w.to_u32(), height: h.to_u32(), scale: 1.0 }, mut packed, mut mb)?
         assert packed.len() == 32 && packed[7] != 0.0
     }
 }
 
-test "bloodshot.gpu: distortion_wave_spec is bit-exact identity at strength 0 and outside rounded-card corners" {
+test "bloodshot.gpu: CustomShaderSpec.distortion_wave is bit-exact identity at strength 0 and outside rounded-card corners" {
     provide { bloodshot.Host } {
         let w: u64 = 320
         let h: u64 = 180
@@ -115,7 +120,7 @@ test "bloodshot.gpu: distortion_wave_spec is bit-exact identity at strength 0 an
             alpha: 1.0
         }]
         let m0: [u8] = std.buf.slice_mut<u8>(mut idle, 0, w * h * 4)
-        bloodshot.shader_apply_pass(sh0, LayerPass.All, none, mut packed, mut m0, w.to_u32(), h.to_u32(), 1.0)?
+        bloodshot.shader_apply_pass(sh0, none, bloodshot.ShaderPassSpec { width: w.to_u32(), height: h.to_u32(), scale: 1.0 }, mut packed, mut m0)?
         for i in 0..(w * h * 4) {
             assert std.buf.get<u8>(idle, i) == std.buf.get<u8>(orig, i)
         }
@@ -137,7 +142,7 @@ test "bloodshot.gpu: distortion_wave_spec is bit-exact identity at strength 0 an
             alpha: 1.0
         }]
         let m1: [u8] = std.buf.slice_mut<u8>(mut masked, 0, w * h * 4)
-        bloodshot.shader_apply_pass(sh1, LayerPass.All, none, mut packed, mut m1, w.to_u32(), h.to_u32(), 1.0)?
+        bloodshot.shader_apply_pass(sh1, none, bloodshot.ShaderPassSpec { width: w.to_u32(), height: h.to_u32(), scale: 1.0 }, mut packed, mut m1)?
         // Four corner triangles of the card bbox (outside the rounded SDF) stay exact card/bg bytes.
         assert ly_px(masked, w, 22, 18, 0) == ly_px(orig, w, 22, 18, 0)
         assert ly_px(masked, w, 22, 18, 1) == ly_px(orig, w, 22, 18, 1)
@@ -148,7 +153,7 @@ test "bloodshot.gpu: distortion_wave_spec is bit-exact identity at strength 0 an
     }
 }
 
-test "bloodshot.gpu: distortion_wave_spec produces R/G/B chromatic split, radial shift and frosted emerald rim in Light Mode" {
+test "bloodshot.gpu: CustomShaderSpec.distortion_wave produces R/G/B chromatic split, radial shift and frosted emerald rim in Light Mode" {
     provide { bloodshot.Host } {
         let w: u64 = 320
         let h: u64 = 180
@@ -159,12 +164,12 @@ test "bloodshot.gpu: distortion_wave_spec produces R/G/B chromatic split, radial
 
         // Wave expands from left (0.12, 0.50); at radius_norm = 0.34 its crest lands squarely over
         // the vertical dark glyph stem at x = 136..146 while leaving x > 250 ahead of the wave.
-        let p = distortion_wave_params(
-            0.12, 0.50, 0.34, 0.13, 1.0,
-            24.0, 1.35, 10.0,
-            0.14, 0.86, 0.38, 0.88,
-            0.75, 1.0, 0.10, 7.0,
-        )
+        let p = DistortionWave {
+            origin_x_norm: 0.12, origin_y_norm: 0.50, radius_norm: 0.34, band_width: 0.13, strength: 1.0,
+            refract_px: 24.0, dispersion: 1.35, blur_px: 10.0,
+            tint_r: 0.14, tint_g: 0.86, tint_b: 0.38, tint_strength: 0.88,
+            speckle: 0.75, light_mode: 1.0, corner_r_norm: 0.10, seed: 7.0,
+        }.params()
         let sh: Vec<ShaderInst> = [ShaderInst {
             rect: ui.Rect.new(20.0, 16.0, 280.0, 148.0)
             kind: ShaderKind.custom(CUSTOM_SHADER_DISTORTION_WAVE, p.raw())
@@ -172,7 +177,7 @@ test "bloodshot.gpu: distortion_wave_spec produces R/G/B chromatic split, radial
             alpha: 1.0
         }]
         let m: [u8] = std.buf.slice_mut<u8>(mut live, 0, w * h * 4)
-        bloodshot.shader_apply_pass(sh, LayerPass.All, none, mut packed, mut m, w.to_u32(), h.to_u32(), 1.0)?
+        bloodshot.shader_apply_pass(sh, none, bloodshot.ShaderPassSpec { width: w.to_u32(), height: h.to_u32(), scale: 1.0 }, mut packed, mut m)?
 
         // 1. Prismatic R/G/B chromatic dispersion + frosted blur across the dark glyph stem:
         //    On a white card, staggered R/G/B refraction creates both warm amber/red fringe pixels
@@ -214,7 +219,7 @@ test "bloodshot.gpu: distortion_wave_spec produces R/G/B chromatic split, radial
     }
 }
 
-test "bloodshot.gpu: distortion_wave_spec produces R/G/B dispersion, radial shift and crimson emissive caustic in Dark Mode" {
+test "bloodshot.gpu: CustomShaderSpec.distortion_wave produces R/G/B dispersion, radial shift and crimson emissive caustic in Dark Mode" {
     provide { bloodshot.Host } {
         let w: u64 = 320
         let h: u64 = 180
@@ -237,7 +242,7 @@ test "bloodshot.gpu: distortion_wave_spec produces R/G/B dispersion, radial shif
             alpha: 1.0
         }]
         let m: [u8] = std.buf.slice_mut<u8>(mut dark, 0, w * h * 4)
-        bloodshot.shader_apply_pass(sh, LayerPass.All, none, mut packed, mut m, w.to_u32(), h.to_u32(), 1.0)?
+        bloodshot.shader_apply_pass(sh, none, bloodshot.ShaderPassSpec { width: w.to_u32(), height: h.to_u32(), scale: 1.0 }, mut packed, mut m)?
 
         let red_fringe: u64 = 0
         let blue_fringe: u64 = 0

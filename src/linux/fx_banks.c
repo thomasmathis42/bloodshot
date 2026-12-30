@@ -91,15 +91,26 @@ const char *bs_bind_patch(const Grids *bank,const float *p,FxPatch *out) {
       return "surface print material requires cloth surface grids (unsupported on this host)";
     return "invalid cloth material parameters";
   }
-  for (int i=9;i<16;++i)
-    if (p[i]) return "unexpected surface effect parameters";
+  for (int i=9;i<12;++i)
+    if (p[i] != 0) return "unexpected surface effect parameters";
+  if (!isfinite(p[12]) || !isfinite(p[13]) || !isfinite(p[14]) ||
+      !isfinite(1.0f + p[12]) || !(1.0f + p[12] > 0.0f) || p[15] != 0.0f)
+    return "invalid surface camera transform";
   if (!out) return NULL;
   Vertex v[MAX_POINTS];
   if (!pose(a,b,p[3],v,false)) return "folded or overlapping interpolated surface";
   unsigned w=out->cols=a[0],h=out->rows=a[1];
+  const bool has_cam = p[12] != 0.0f || p[13] != 0.0f || p[14] != 0.0f;
+  const double scale = 1.0 + (double)p[12], tx = (double)p[13], ty = (double)p[14];
   for (unsigned i=0;i<w*h;++i) {
-    float q=v[i].q;
-    out->points[i]=(GridPoint){v[i].x,v[i].y,q*(i%w)/(w-1),q*(i/w)/(h-1),q};
+    float x=v[i].x,y=v[i].y,q=v[i].q;
+    if (has_cam) {
+      double px=(double)x*scale+tx, py=(double)y*scale+ty;
+      if (!(fabs(px)<=1048576.0 && fabs(py)<=1048576.0))
+        return "projected surface vertex out of range";
+      x=(float)px; y=(float)py;
+    }
+    out->points[i]=(GridPoint){x,y,q*(i%w)/(w-1),q*(i/w)/(h-1),q};
   }
   return NULL;
 }

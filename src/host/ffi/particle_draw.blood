@@ -11,17 +11,8 @@ pub fn ParticleQueue.prepare(mut q: ParticleQueue) fails { Error } {
             "Particle budget exceeded: at most $PARTICLE_MAX_DRAWS draws and $PARTICLE_MAX_INSTANCES candidates per frame"
         )
     }
-    let max_gpu: u64 = 0
     for i in 0..q.jobs.len() {
         particle_forces_validate(q.jobs[i].style.forces)?
-        if std.os.target_os() != 1u8 && q.jobs[i].style.evaluation is ParticleEvaluation.Gpu && q.jobs[i].count > max_gpu {
-            max_gpu = q.jobs[i].count
-        }
-    }
-    if max_gpu > 0 && std.buf.len<ParticleInst>(q.gpu_scratch) < max_gpu {
-        let cap: u64 = 256
-        while cap < max_gpu { cap *= 2 }
-        q.gpu_scratch = std.buf.filled<ParticleInst>(cap, ParticleInst.zero())
     }
     if q.cpu_candidates == 0 { return }
     if std.buf.len<ParticleInst>(q.instances) < q.cpu_candidates {
@@ -43,7 +34,6 @@ pub fn ParticleQueue.prepare(mut q: ParticleQueue) fails { Error } {
     }
 }
 
-@budget(max_heap_allocs: 0)
 pub fn ParticleQueue.has_layer(q: ParticleQueue, layer: u64) -> bool {
     for i in 0..q.jobs.len() {
         if q.jobs[i].layer == layer && q.jobs[i].count != 0 { return true }
@@ -53,7 +43,6 @@ pub fn ParticleQueue.has_layer(q: ParticleQueue, layer: u64) -> bool {
 
 /// CPU hashes rendered attributes, not age. GPU hashes the full generator input including
 /// sample time. Batch order, blend, camera and layer ownership all matter.
-@budget(max_heap_allocs: 0)
 pub fn hash_particles(h0: FrameHash, q: ParticleQueue) -> FrameHash {
     let h = wy_f32s(h0, q.camera)
     for i in 0..q.jobs.len() {

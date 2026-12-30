@@ -233,7 +233,13 @@ case "$cmd" in
     check_sizes_and_hygiene step
 
     step "test"
-    "$0" test
+    # A cold macOS Metal binary archive takes ~176 s to compile the two
+    # all-branches BsControlGeneric PSO tests (~7 s warm); default to 600 s.
+    if [[ $OSTYPE == darwin* ]]; then
+      BLOOD_TEST_TIMEOUT_MS="${BLOOD_TEST_TIMEOUT_MS:-600000}" "$0" test
+    else
+      "$0" test
+    fi
 
     step "movie frame selection, clocks and layout"
     # The pure tests also run on machines without the optional media libraries.
@@ -241,15 +247,20 @@ case "$cmd" in
       "$BLOOD" lint . --frozen &&
       "$BLOOD" test frames_tests.blood --engine vm --frozen)
     if [[ $WINDOWS == 0 ]]; then
-      wand=MagickWand-7.Q16HDRI
-      if [[ $OSTYPE == linux* ]]; then wand=MagickWand-6.Q16; fi
+      if [[ $OSTYPE == linux* ]]; then
+        frames_pkgs=('libavfilter >= 11' freetype2)
+        frames_need="FFmpeg 8+ with libx264, ffprobe and freetype2"
+      else
+        frames_pkgs=('libavfilter >= 11')
+        frames_need="FFmpeg 8+ with libx264 and ffprobe"
+      fi
       if command -v ffprobe >/dev/null && command -v ffmpeg >/dev/null &&
-         command -v pkg-config >/dev/null && pkg-config --exists 'libavfilter >= 11' "$wand" &&
+         command -v pkg-config >/dev/null && pkg-config --exists "${frames_pkgs[@]}" &&
          [[ "$(ffmpeg -v error -encoders)" == *" libx264 "* ]]; then
         build_tool frames_parity
         (cd "$ROOT" && "$TOOL_BIN")
       else
-        echo "skipped movie integration tests (requires FFmpeg 8+ with libx264, ffprobe and $wand)"
+        echo "skipped movie integration tests (requires $frames_need)"
       fi
     fi
 
@@ -264,7 +275,7 @@ case "$cmd" in
       step "render farm and Linux stamps/routes Blood runners"
       (lock_compiler && cd "$ROOT/tools/farm" && unset BLOOD_DB &&
         "$BLOOD" load . && "$BLOOD" check . --frozen &&
-        "$BLOOD" test farm_unit_tests.blood farm_e2e_tests.blood --frozen)
+        "$BLOOD" test farm_unit_tests.blood farm_cas_tests.blood farm_e2e_tests.blood farm_resume_tests.blood --frozen)
       (lock_compiler && cd "$ROOT/tools/linux_stamps_routes" && unset BLOOD_DB &&
         "$BLOOD" load . && "$BLOOD" lint . --frozen &&
         "$BLOOD" test tests.blood --frozen)
@@ -292,23 +303,23 @@ case "$cmd" in
     run_inspect_or_frame "$@"
     ;;
   qa)
-    build_if_needed src/cli/qa.blood
+    build_if_needed src/cli/qa.blood "$ROOT/target/.bin"
     exec "$EXAMPLE_BIN" "$@"
     ;;
   sheet)
-    build_if_needed src/cli/sheet.blood
+    build_if_needed src/cli/sheet.blood "$ROOT/target/.bin"
     exec "$EXAMPLE_BIN" "$@"
     ;;
   image)
-    build_if_needed src/cli/sheet.blood
+    build_if_needed src/cli/sheet.blood "$ROOT/target/.bin"
     exec "$EXAMPLE_BIN" image "$@"
     ;;
   probe)
-    build_if_needed src/cli/probe.blood
+    build_if_needed src/cli/probe.blood "$ROOT/target/.bin"
     exec "$EXAMPLE_BIN" "$@"
     ;;
   daylight)
-    build_if_needed src/cli/sky_meter.blood
+    build_if_needed src/cli/sky_meter.blood "$ROOT/target/.bin"
     "$EXAMPLE_BIN" "$@"
     ;;
   scout)
@@ -395,7 +406,7 @@ Studio
   ./scripts/bloodshot diff still.png cut.mp4@f36 --out diff.png --json  Compare a decoded frame directly
   ./scripts/bloodshot frames cut.mp4 --at f34 --out still.png [--json]  Full-size movie frame
   ./scripts/bloodshot sheet [args...]             Build labeled contact sheets from PNGs or frame folders
-  ./scripts/bloodshot image <crop|grid|probe|exr2png|deflicker> [args...]  Offline image inspection and utilities
+  ./scripts/bloodshot image <crop|grid|probe|exr2png|deflicker|flash-limit> [args...]  Offline image inspection and utilities
   ./scripts/bloodshot qa [args...]                Photosensitivity, picture-health and audio QA (JSON)
   ./scripts/bloodshot probe [--json] [--section NAME]  Inspect engine limits, materials, transfer and camera
   ./scripts/bloodshot frames cut.mp4 --at 0,34,90 --out picks.png --json  Labeled contact sheet

@@ -33,7 +33,12 @@ BLOODSHOT_EXPORT void bloodshot_canvas_release_children(void) {
     pthread_mutex_lock(&bs_cv_mu);
     bs_cv_selected = 0;
     for (unsigned i = 1; i <= BS_COMP_MAX; ++i) {
-        if (bs_cv_replays[i].inflight) [bs_cv_replays[i].inflight waitUntilCompleted];
+        if (bs_cv_replays[i].inflight) {
+            char err[BS_ERR_CAP];
+            if (!bs_metal_wait(bs_cv_replays[i].inflight, "GPU canvas child shutter batch failed", err, sizeof(err))) {
+                bs_cv_fail(err);
+            }
+        }
         bs_cv_canvases[i] = (BsCanvas){0};
         bs_cv_replays[i] = (BsReplay){0};
     }
@@ -62,9 +67,9 @@ static void cv_filtered_commit_locked(void);
 
 static bool cv_wait_cb(id<MTLCommandBuffer> cb) {
     if (!cb) return true;
-    if (cb.status < MTLCommandBufferStatusCompleted) [cb waitUntilCompleted];
-    if (cb.status == MTLCommandBufferStatusCompleted) return true;
-    bs_err_set_ns(bs_cv_err, sizeof(bs_cv_err), "GPU canvas shutter batch failed", cb.error);
+    char err[BS_ERR_CAP];
+    if (bs_metal_wait(cb, "GPU canvas shutter batch failed", err, sizeof(err))) return true;
+    bs_cv_fail(err);
     g_cv.step_ok = false;
     g_replay.stills.coverage = (MTLRegion){0};
     return false;
@@ -82,7 +87,7 @@ bool bs_cv_submit_locked(void) {
 // An abandoned exposure may have submitted work before a later arm failed.
 void bs_cv_discard_locked(void) {
     bs_cv_take_batch_locked();
-    [g_replay.inflight waitUntilCompleted];
+    (void)cv_wait_cb(g_replay.inflight);
     g_replay.inflight = nil;
     g_replay.stills.coverage = (MTLRegion){0};
     if (g_cv.fx.picture.active >= 0) {
@@ -310,6 +315,97 @@ static id<MTLTexture> cv_child_picture(const QuadInst *quads, uint64_t nq, const
     return t.width == g_cv.width && t.height == g_cv.height ? t : nil;
 }
 
+// A >8-bit video plate bound as linear, premultiplied RGBA16Float on a deep canvas,
+// alone on the base pass or a pre-comp layer. Bypass pkg/ui's BGRA8Unorm_sRGB target
+// so 10..16-bit precision survives into compositing, effects, shutter and CinemaGrade.
+static id<MTLTexture> cv_deep_video_picture(const QuadInst *quads, uint64_t nq,
+                                            const ImageInst *image, bool *exact) {
+    static const uint64_t bound[3] = {1, 1, 0};
+    if (!g_cv.deep || !image || !(image->image & UI_IMAGE_EXTERNAL) || g_cv.scale <= 0.0f ||
+        g_cv.sh_count || g_cv.particles.count) return nil;
+    if (g_cv.mode == BS_CV_BASE) {
+        if (g_cv.trace.count || g_cv.cards.count || g_cv.cards.flat || g_cv.exr_handle) return nil;
+    } else if (g_cv.mode == BS_CV_LAYER) {
+        if (g_cv.mesh.count || g_cv.puppet.count) return nil;
+    } else {
+        return nil;
+    }
+    if (!bs_still_only(image, quads, nq, bound, 3)) return nil;
+    id<MTLTexture> t = bs_film_video_bound_tex(image->image & ~UI_IMAGE_EXTERNAL);
+    if (!t) return nil;
+    static const float full_uv[4] = {0, 0, 1, 1};
+    static const float none[4] = {0, 0, 0, 0};
+    const float full[4] = {0, 0, (float)g_cv.width / g_cv.scale, (float)g_cv.height / g_cv.scale};
+    bool unit_tint = true;
+    for (unsigned i = 0; i < 4; ++i)
+        if ((float)image->tint[i] != 1.0f) unit_tint = false;
+    *exact = unit_tint && t.width == g_cv.width && t.height == g_cv.height &&
+        !memcmp(&image->rect, full, sizeof(full)) &&
+        !memcmp(&image->uv, full_uv, sizeof(full_uv)) &&
+        (!memcmp(&image->clip, none, sizeof(none)) || !memcmp(&image->clip, full, sizeof(full)));
+    return t;
+}
+
+static bool cv_encode_deep_video_locked(id<MTLCommandBuffer> cb, uint32_t mode,
+                                        id<MTLTexture> tex, const ImageInst *image, bool exact) {
+    id<MTLTexture> src = tex;
+    if (!exact) {
+        id<MTLTexture> dst = mode == BS_CV_BASE ? g_cv.film : g_cv.film_layer;
+        if (!bs_film_sample_plate(&g_cv, cb, tex, dst, image, bs_cv_err, sizeof(bs_cv_err))) return false;
+        src = dst;
+    }
+    return bs_cv_encode_flush(cb, mode, src);
+}
+
+bool bs_cv_try_deep_video_sync_locked(const QuadInst *quads, uint64_t nq, const ImageInst *image) {
+    bool exact = false;
+    id<MTLTexture> tex = cv_deep_video_picture(quads, nq, image, &exact);
+    if (!tex) return false;
+    const uint32_t mode = g_cv.mode;
+    g_cv.mode = BS_CV_IDLE;
+    if (!bs_cv_submit_locked()) return true;
+    id<MTLCommandBuffer> cb = [bs_metal_queue() commandBuffer];
+    if (!cb) {
+        bs_cv_fail("GPU canvas command buffer unavailable");
+        g_cv.step_ok = false;
+        return true;
+    }
+    if (!cv_encode_deep_video_locked(cb, mode, tex, image, exact)) {
+        bs_cv_fail("GPU canvas deep video encode failed");
+        g_cv.step_ok = false;
+        return true;
+    }
+    char err[BS_ERR_CAP];
+    g_cv.step_ok = bs_metal_finish(cb, "GPU canvas deep video flush failed", err, sizeof(err));
+    if (!g_cv.step_ok) bs_cv_fail(err);
+    return true;
+}
+
+// A Scene3D base pass with no 2D UI primitives or particles only needs a transparent
+// overlay. Encode it directly on the canvas queue so pkg/ui never opens a Metal raster
+// render pass just to clear the offscreen target to zero. Returns true when consumed,
+// including on failure so a failed pass is never hidden by a fallback UI draw.
+bool bs_cv_try_empty_scene3d_base_locked(void) {
+    if (g_cv.mode != BS_CV_BASE || g_cv.trace.count == 0 || g_cv.particles.count) return false;
+    g_cv.mode = BS_CV_IDLE;
+    if (!bs_cv_submit_locked()) return true;
+    id<MTLCommandBuffer> cb = [bs_metal_queue() commandBuffer];
+    if (!cb) {
+        bs_cv_fail("GPU canvas command buffer unavailable");
+        g_cv.step_ok = false;
+        return true;
+    }
+    if (!bs_cv_encode_flush(cb, BS_CV_BASE, nil)) {
+        bs_cv_fail("GPU canvas base encode failed");
+        g_cv.step_ok = false;
+        return true;
+    }
+    char err[BS_ERR_CAP];
+    g_cv.step_ok = bs_metal_finish(cb, "GPU canvas flush failed", err, sizeof(err));
+    if (!g_cv.step_ok) bs_cv_fail(err);
+    return true;
+}
+
 // Return zero only to request a synchronous UI draw. A failed batch is consumed:
 // its missing passes must fail the frame, never be hidden by a successful fallback.
 BLOODSHOT_EXPORT uint64_t bloodshot_canvas_try_batch(const QuadInst *quads, uint64_t nq,
@@ -322,11 +418,16 @@ BLOODSHOT_EXPORT uint64_t bloodshot_canvas_try_batch(const QuadInst *quads, uint
         const bool bad_slices = (nq && !quads) || (nt && !tris) || (nm && !images) || (nk && !picture);
         id<MTLTexture> child = !bad_slices && nm == 1 && !nt && !other && nk == 3 && !picture[0] && !picture[1]
             ? cv_child_picture(quads, nq, images, picture[2]) : nil;
-        const bool native = child || (!bad_slices && cv_batchable(quads, nq, tris, nt, other));
-        const bool still = native && nm == 1 && !nt && !g_cv.particles.count && g_cv.mode == BS_CV_LAYER &&
+        bool deep_exact = false;
+        id<MTLTexture> deep_video = !bad_slices && !child && nm == 1 && !nt && !other
+            ? cv_deep_video_picture(quads, nq, images, &deep_exact) : nil;
+        const bool native = child || deep_video || (!bad_slices && cv_batchable(quads, nq, tris, nt, other));
+        const bool still = native && !child && !deep_video && nm == 1 && !nt && !g_cv.particles.count && g_cv.mode == BS_CV_LAYER &&
             bs_still_only(images, quads, nq, picture, nk);
         const BsStillRaster *hit = still ? bs_still_lookup(&g_replay.stills, images, picture) : NULL;
-        if (!native || (nm && !hit && !child)) {
+        if (!bad_slices && !nq && !nt && !nm && !other && bs_cv_try_empty_scene3d_base_locked()) {
+            // Consumed directly on the canvas queue (g_cv.mode is already BS_CV_IDLE).
+        } else if (!native || (nm && !hit && !child && !deep_video)) {
             if (bad_slices) bs_err_set(bs_cv_err, sizeof(bs_cv_err), "invalid GPU canvas batch slice");
             // The UI uses its own queue. Finish our writes before its hook reads them.
             handled = !bs_cv_submit_locked();
@@ -339,6 +440,9 @@ BLOODSHOT_EXPORT uint64_t bloodshot_canvas_try_batch(const QuadInst *quads, uint
             id<MTLCommandBuffer> cb = g_replay.batch;
             if (child) {
                 g_cv.step_ok = cb && bs_cv_encode_flush(cb, BS_CV_LAYER, child);
+            } else if (deep_video) {
+                g_cv.step_ok = cb && cv_encode_deep_video_locked(cb, g_cv.mode, deep_video, images, deep_exact);
+                if (g_cv.mode == BS_CV_LAYER && g_cv.fx.picture.active >= 0) cv_filtered_commit_locked();
             } else if (hit) {
                 g_cv.step_ok = cb && cv_still_restore(cb, hit);
                 if (g_cv.fx.picture.active >= 0) cv_filtered_commit_locked();

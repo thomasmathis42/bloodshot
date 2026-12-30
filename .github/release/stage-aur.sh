@@ -7,8 +7,8 @@
 version=${1:?Usage: $0 <version> <out-dir>}
 out=${2:?Usage: $0 <version> <out-dir>}
 release=${RELEASE:-https://anoma.ly/release}
-ffurl="https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n8.1.3-1018-g945159fc5b-linux64-gpl-shared-8.1.tar.xz"
-ffsha="e74164b65c9ea1487ace76af2c1ff7b3b1476bd4d62bd584b0fd986e0a8f3222"
+ffurl="https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n8.1.3-1018-g945159fc5b-linux64-lgpl-shared-8.1.tar.xz"
+ffsha="179ac9ed630bb93420b17fd21a4c790cf32e10e6a171ea40decff096d103f727"
 temporary=$(mktemp -d)
 trap 'rm -rf "$temporary"' EXIT
 manifest="$temporary/manifest.json"
@@ -28,14 +28,14 @@ pkgrel=1
 pkgdesc="Code-first GPU motion graphics and film studio"
 arch=('x86_64')
 url="https://github.com/anomalyco/bloodshot"
-license=('MIT')
+license=('MIT' 'LGPL-3.0-or-later')
 provides=('bloodshot')
 conflicts=('bloodshot')
 depends=('cairo' 'fontconfig' 'freetype2' 'fribidi' 'glu' 'harfbuzz' 'libexif' 'libgcc' 'libpng' 'libxcb' 'libxkbcommon' 'wayland' 'zlib')
 options=('!debug' '!strip')
 source_x86_64=(
   "bloodshot-$version-linux-x64.tar.gz::$url"
-  "ffmpeg-8.1.3-linux64-gpl-shared-8.1.tar.xz::$ffurl"
+  "ffmpeg-8.1.3-linux64-lgpl-shared-8.1.tar.xz::$ffurl"
 )
 sha256sums_x86_64=('$sha' '$ffsha')
 
@@ -43,7 +43,7 @@ package() {
   install -Dm755 "\$srcdir/bloodshot" "\$pkgdir/usr/lib/bloodshot/bloodshot"
   install -d "\$pkgdir/usr/lib/bloodshot"
   for lib in libswscale.so.9 libavformat.so.62 libavcodec.so.62 libavutil.so.60 libswresample.so.6; do
-    cp -a "\$srcdir/ffmpeg-n8.1.3-1018-g945159fc5b-linux64-gpl-shared-8.1/lib/\$lib"* "\$pkgdir/usr/lib/bloodshot/"
+    cp -a "\$srcdir/ffmpeg-n8.1.3-1018-g945159fc5b-linux64-lgpl-shared-8.1/lib/\$lib"* "\$pkgdir/usr/lib/bloodshot/"
   done
   chmod 755 "\$pkgdir"/usr/lib/bloodshot/lib*.so*
   install -d "\$pkgdir/usr/bin"
@@ -59,8 +59,8 @@ WRAP
   if [ -f "\$srcdir/THIRD-PARTY-NOTICES.md" ]; then
     install -Dm644 "\$srcdir/THIRD-PARTY-NOTICES.md" "\$pkgdir/usr/share/licenses/\$pkgname/THIRD-PARTY-NOTICES.md"
   fi
-  if [ -f "\$srcdir/ffmpeg-n8.1.3-1018-g945159fc5b-linux64-gpl-shared-8.1/LICENSE.txt" ]; then
-    install -Dm644 "\$srcdir/ffmpeg-n8.1.3-1018-g945159fc5b-linux64-gpl-shared-8.1/LICENSE.txt" "\$pkgdir/usr/share/licenses/\$pkgname/FFmpeg-LICENSE.txt"
+  if [ -f "\$srcdir/ffmpeg-n8.1.3-1018-g945159fc5b-linux64-lgpl-shared-8.1/LICENSE.txt" ]; then
+    install -Dm644 "\$srcdir/ffmpeg-n8.1.3-1018-g945159fc5b-linux64-lgpl-shared-8.1/LICENSE.txt" "\$pkgdir/usr/share/licenses/\$pkgname/FFmpeg-LICENSE.txt"
   fi
 }
 EOF

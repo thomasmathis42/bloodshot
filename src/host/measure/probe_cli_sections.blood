@@ -288,16 +288,24 @@ priv fn probe_env_json() -> str {
             desc: "Path-space roughness regularization (0 = off, 1 = Cycles-like).",
         }),
         probe_env_item(ProbeEnvItem {
+            name: "BLOODSHOT_LIGHT_TREE", values: "auto|0|1", def_val: "auto", scope: "pathtrace",
+            desc: "MetalRT SAOH many-light BVH (auto enables at >= 16 finite lights; 0 = flat CDF; 1 = force on).",
+        }),
+        probe_env_item(ProbeEnvItem {
             name: "BLOODSHOT_AOV_DIR", values: "directory path", def_val: "unset", scope: "pathtrace",
             desc: "Writes linear ZIP HALF EXR AOVs as f<tick>_<name>.exr.",
         }),
         probe_env_item(ProbeEnvItem {
             name: "BLOODSHOT_AOV", values: "comma-separated names", def_val: "default 7", scope: "pathtrace",
-            desc: "Subset of albedo,normal,roughness,depth,diffuse,specular,id,volume,sky,transmittance,matte.",
+            desc: "Subset of albedo,normal,roughness,depth,diffuse,specular,id,volume,sky,transmittance,matte,group0..group7 (or light_groups shorthand; MetalRT).",
         }),
         probe_env_item(ProbeEnvItem {
             name: "BLOODSHOT_DENOISE", values: "oidn", def_val: "unset", scope: "pathtrace",
             desc: "Enables opt-in GPU OpenImageDenoise 2.x Metal backend when set to oidn.",
+        }),
+        probe_env_item(ProbeEnvItem {
+            name: "BLOODSHOT_TRACE_DETAIL", values: "1|2", def_val: "1", scope: "pathtrace",
+            desc: "MetalRT: trace and denoise at twice the width and height with a quarter of the samples per site.",
         }),
         probe_env_item(ProbeEnvItem {
             name: "BLOODSHOT_TEMPORAL_MERGE", values: "0|1|2", def_val: "0", scope: "pathtrace",
@@ -308,8 +316,8 @@ priv fn probe_env_json() -> str {
             desc: "OIDN beauty filter quality (aux prefilters step down one tier).",
         }),
         probe_env_item(ProbeEnvItem {
-            name: "BLOODSHOT_DENOISE_AUX", values: "clean|prefilter|noisy", def_val: "clean", scope: "pathtrace",
-            desc: "OIDN albedo/normal auxiliary guide mode.",
+            name: "BLOODSHOT_DENOISE_AUX", values: "auto|clean|prefilter|noisy", def_val: "auto", scope: "pathtrace",
+            desc: "OIDN albedo/normal auxiliary guide mode; auto prefilters while a lit Medium3D is in the scene.",
         }),
         probe_env_item(ProbeEnvItem {
             name: "BLOODSHOT_DENOISE_F32", values: "1", def_val: "0", scope: "pathtrace",

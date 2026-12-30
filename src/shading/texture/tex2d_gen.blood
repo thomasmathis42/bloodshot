@@ -1,8 +1,8 @@
 /// Seeded, deterministic, periodic-capable 2D procedural texture generators:
 /// seamless `fbm_tile`, `worley_tile`, `curl_warp`, O(1)-per-pixel
 /// `glitter_voronoi` (replaces k-d trees over hundreds of thousands of flakes),
-/// fabric weaves (`weave_satin`, `weave_plain`, `weave_twill`) with hem and
-/// dashed-stitch helpers, and soft-AA shape masks (`draw_disc`, `draw_ellipse`,
+/// hem and dashed-stitch helpers (fabric weaves and `velvet_nap` live in
+/// `tex2d_weave.blood`), and soft-AA shape masks (`draw_disc`, `draw_ellipse`,
 /// `draw_rect`, `vignette`).
 ///
 /// Reuses `Noise`, `noise_grad2`, `noise_jitter`, `noise_slab`, and `smoother`
@@ -90,7 +90,7 @@ priv fn FbmTileKernel.sample(k: FbmTileKernel, x: u32, y: u32) -> f32 {
         p *= 2u64
     }
     let norm = if wt > 0.0f32 { acc / wt } else { 0.0f32 }
-    tex2d_clamp01_safe(0.5f32 + 0.5f32 * norm)
+    ui.clamp01(0.5f32 + 0.5f32 * norm)
 }
 
 impl PixelKernel<f32> for FbmTileKernel {
@@ -211,13 +211,22 @@ pub fn Field2D.curl_warp(
     Field2D { w: f.w, h: f.h, data: out }
 }
 
-/// O(1)-per-pixel seamless Voronoi glitter flake map over `cells_x x cells_y`
+/// Cell grid, tilt distribution, and seed for `glitter_voronoi`.
+@derive(Copy)
+pub struct GlitterSpec {
+    pub cells_x: u32 = 64u32
+    pub cells_y: u32 = 64u32
+    pub tilt_sigma: f32 = 0.25f32
+    pub seed: u32 = 0u32
+}
+
+/// O(1)-per-pixel seamless Voronoi glitter flake map over `spec.cells_x x spec.cells_y`
 /// jittered cells. Returns `(slopes, flake_id)` where each flake carries a
-/// deterministic isotropic Gaussian tilt (`sigma = tilt_sigma`, Box-Muller) and
+/// deterministic isotropic Gaussian tilt (`sigma = spec.tilt_sigma`, Box-Muller) and
 /// a uniform per-flake ID in `[0, 1]` for density/tint/roughness variation.
-pub fn glitter_voronoi(
-    w: u32, h: u32, cells_x: u32, cells_y: u32, tilt_sigma: f32, seed: u32,
-) -> (Slope2D, Field2D) {
+pub fn glitter_voronoi(w: u32, h: u32, spec: GlitterSpec) -> (Slope2D, Field2D) {
+    let cells_x = spec.cells_x; let cells_y = spec.cells_y
+    let tilt_sigma = spec.tilt_sigma; let seed = spec.seed
     let wu = w.to_u64(); let hu = h.to_u64(); let n = wu * hu
     if n == 0u64 || cells_x == 0u32 || cells_y == 0u32 {
         return (Slope2D.zeros(w, h), Field2D.zeros(w, h))
@@ -277,142 +286,10 @@ pub fn glitter_voronoi(
             id_out.push((hi >> 8u32).to_f32() * (1.0f32 / 16777215.0f32))
         }
     }
-    (Slope2D { w, h, dx: dx_out, dy: dy_out }, Field2D { w, h, data: id_out })
+    (Slope2D { width: w, height: h, dx: dx_out, dy: dy_out }, Field2D { w, h, data: id_out })
 }
 
-// ── Fabric weaves, hems & dashed stitches ────────────────────────────────────
-
-/// Output maps of `weave_satin`, `weave_plain`, and `weave_twill` (all in `[0, 1]`).
-pub struct Weave2D {
-    pub height: Field2D
-    pub roughness: Field2D
-    pub sheen: Field2D
-}
-
-/// Parameters for procedural woven fabric tiles.
-/// For seamless tiling, choose `warp_count` and `weft_count` to be multiples of
-/// the pattern repeat (`2` for plain, `twill_over + twill_under` for twill,
-/// `harness` for satin).
-@derive(Copy)
-pub struct WeaveSpec {
-    pub warp_count: u32 = 20u32
-    pub weft_count: u32 = 20u32
-    pub yarn_width: f32 = 0.86f32
-    pub rough_warp: f32 = 0.26f32
-    pub rough_weft: f32 = 0.48f32
-    pub rough_gap: f32 = 0.88f32
-    /// Satin harness count (e.g. 5 or 8).
-    pub harness: u32 = 5u32
-    /// Satin step/counter (coprime to `harness`, e.g. 2 for 5-harness, 3 for 8-harness).
-    pub step: u32 = 2u32
-    pub twill_over: u32 = 2u32
-    pub twill_under: u32 = 2u32
-    /// Subtle diagonal yarn-twist micro-ripple amplitude in `[0, 0.3]`.
-    pub twist_amp: f32 = 0.06f32
-    pub seed: u32 = 1u32
-}
-
-@inline
-priv fn tex2d_yarn_crown(f: f32, half_w: f32) -> f32 {
-    let d = std.f32.abs(f - 0.5f32) / half_w
-    if d >= 1.0f32 { 0.0f32 } else { std.f32.sqrt(1.0f32 - d * d) }
-}
-
-@derive(Copy)
-priv enum WeaveKind {
-    Plain
-    Twill
-    Satin
-}
-
-priv fn tex2d_weave_impl(w: u32, h: u32, spec: WeaveSpec, kind: WeaveKind) -> Weave2D {
-    let wu = w.to_u64(); let hu = h.to_u64(); let n = wu * hu
-    if n == 0u64 {
-        return Weave2D {
-            height: Field2D.zeros(w, h),
-            roughness: Field2D.zeros(w, h),
-            sheen: Field2D.zeros(w, h),
-        }
-    }
-    let nx = if spec.warp_count == 0u32 { 1u32 } else { spec.warp_count }
-    let ny = if spec.weft_count == 0u32 { 1u32 } else { spec.weft_count }
-    let half_w = std.num.clamp<f32>(tex2d_finite_or(spec.yarn_width, 0.85f32), 0.1f32, 1.0f32) * 0.5f32
-    let twist = std.num.clamp<f32>(tex2d_finite_or(spec.twist_amp, 0.0f32), 0.0f32, 0.3f32)
-    let harness = if spec.harness < 2u32 { 5u32 } else { spec.harness }
-    let step = spec.step % harness
-    let step_s = if step == 0u32 { 1u32 } else { step }
-    let t_over = if spec.twill_over == 0u32 { 1u32 } else { spec.twill_over }
-    let t_per = t_over + (if spec.twill_under == 0u32 { 1u32 } else { spec.twill_under })
-    let ns = Noise { seed: spec.seed }
-    let inv_w = nx.to_f32() / w.to_f32()
-    let inv_h = ny.to_f32() / h.to_f32()
-    let ht = Vec.with_capacity<f32>(n)
-    let rg = Vec.with_capacity<f32>(n)
-    let sh = Vec.with_capacity<f32>(n)
-    for y in 0u64..hu {
-        let py = (y.to_f32() + 0.5f32) * inv_h
-        let iyf = std.f32.floor(py)
-        let fy = py - iyf
-        let iy = (iyf.to_u32()) % ny
-        let weft_var = 1.0f32 + 0.04f32 * ns.signed(0i32, iy.to_i32(), 1i32, 0i32)
-        let cw_weft = tex2d_yarn_crown(fy, half_w)
-        for x in 0u64..wu {
-            let px = (x.to_f32() + 0.5f32) * inv_w
-            let ixf = std.f32.floor(px)
-            let fx = px - ixf
-            let ix = (ixf.to_u32()) % nx
-            let warp_var = 1.0f32 + 0.04f32 * ns.signed(ix.to_i32(), 0i32, 2i32, 0i32)
-            let cw_warp = tex2d_yarn_crown(fx, half_w)
-            let warp_over = match kind {
-                .Plain => ((ix + iy) & 1u32) == 0u32
-                .Twill => ((ix + iy) % t_per) < t_over
-                // Warp-faced satin: single weft binding point per harness repeat.
-                .Satin => (iy % harness) != ((ix.wrapping_mul(step_s)) % harness)
-            }
-            let arch_y = 0.88f32 + 0.12f32 * std.f32.sin(std.f32.PI * fy)
-            let arch_x = 0.88f32 + 0.12f32 * std.f32.sin(std.f32.PI * fx)
-            let tw_warp = 1.0f32 + twist * std.f32.sin(std.f32.TAU * (fx * 2.0f32 + fy * 3.0f32))
-            let tw_weft = 1.0f32 + twist * std.f32.sin(std.f32.TAU * (fy * 2.0f32 - fx * 3.0f32))
-            let h_warp = cw_warp * (if warp_over { 0.92f32 * arch_y } else { 0.48f32 }) * warp_var * tw_warp
-            let h_weft = cw_weft * (if warp_over { 0.48f32 } else { 0.92f32 * arch_x }) * weft_var * tw_weft
-            if h_warp <= 0.0f32 && h_weft <= 0.0f32 {
-                ht.push(0.0f32)
-                rg.push(tex2d_clamp01_safe(spec.rough_gap))
-                sh.push(0.0f32)
-            } else if h_warp >= h_weft {
-                let cov = tex2d_clamp01_safe(cw_warp)
-                ht.push(tex2d_clamp01_safe(h_warp))
-                rg.push(tex2d_clamp01_safe(spec.rough_gap + (spec.rough_warp - spec.rough_gap) * cov))
-                sh.push(tex2d_clamp01_safe(cov * (if warp_over { 1.0f32 } else { 0.55f32 })))
-            } else {
-                let cov = tex2d_clamp01_safe(cw_weft)
-                ht.push(tex2d_clamp01_safe(h_weft))
-                rg.push(tex2d_clamp01_safe(spec.rough_gap + (spec.rough_weft - spec.rough_gap) * cov))
-                sh.push(tex2d_clamp01_safe(cov * 0.45f32))
-            }
-        }
-    }
-    Weave2D {
-        height: Field2D { w, h, data: ht },
-        roughness: Field2D { w, h, data: rg },
-        sheen: Field2D { w, h, data: sh },
-    }
-}
-
-/// Warp-faced satin weave (long lustrous warp floats, e.g. 5- or 8-harness).
-pub fn weave_satin(w: u32, h: u32, spec: WeaveSpec) -> Weave2D {
-    tex2d_weave_impl(w, h, spec, .Satin)
-}
-
-/// Balanced 1/1 plain weave.
-pub fn weave_plain(w: u32, h: u32, spec: WeaveSpec) -> Weave2D {
-    tex2d_weave_impl(w, h, spec, .Plain)
-}
-
-/// Diagonal twill weave (`twill_over / twill_under`).
-pub fn weave_twill(w: u32, h: u32, spec: WeaveSpec) -> Weave2D {
-    tex2d_weave_impl(w, h, spec, .Twill)
-}
+// ── Hems & dashed stitches (weaves & velvet nap live in tex2d_weave.blood) ───
 
 /// Band parameters for a folded hem or selvedge edge in pixel coordinates.
 @derive(Copy)
@@ -515,8 +392,9 @@ pub fn Field2D.draw_stitch(mut f: Field2D, spec: StitchSpec) {
 
 // ── Soft-AA shape masks & vignette ───────────────────────────────────────────
 
-/// Paint a soft-AA disc centred at `(cx, cy)` (pixel coords), blending toward `value`.
-pub fn Field2D.draw_disc(mut f: Field2D, cx: f32, cy: f32, radius: f32, feather_px: f32, value: f32) {
+/// Paint a soft-AA disc centred at `center` (pixel coords), blending toward `value`.
+pub fn Field2D.draw_disc(mut f: Field2D, center: Point2, radius: f32, feather_px: f32, value: f32) {
+    let cx = center.x; let cy = center.y
     let wu = f.w.to_u64(); let hu = f.h.to_u64()
     if wu == 0u64 || hu == 0u64 || !(radius > 0.0f32) { return }
     let fe = if feather_px > 0.0f32 { feather_px } else { 0.0f32 }
@@ -542,30 +420,39 @@ pub fn Field2D.draw_disc(mut f: Field2D, cx: f32, cy: f32, radius: f32, feather_
     }
 }
 
-/// Paint a rotated soft-AA ellipse centred at `(cx, cy)` with semi-axes `(rx, ry)`
-/// (pixel coords), blending toward `value`.
-pub fn Field2D.draw_ellipse(
-    mut f: Field2D, cx: f32, cy: f32, rx: f32, ry: f32,
-    angle_rad: f32, feather_px: f32, value: f32,
-) {
+/// Geometry and paint settings for `Field2D.draw_ellipse` (pixel coordinates).
+@derive(Copy)
+pub struct EllipseSpec {
+    pub center_x: f32 = 0.0
+    pub center_y: f32 = 0.0
+    pub radius_x: f32 = 1.0
+    pub radius_y: f32 = 1.0
+    pub angle_rad: f32 = 0.0
+    pub feather_px: f32 = 1.0
+    pub value: f32 = 1.0
+}
+
+/// Paint a rotated soft-AA ellipse defined by `spec`, blending toward `spec.value`.
+pub fn Field2D.draw_ellipse(mut f: Field2D, spec: EllipseSpec) {
     let wu = f.w.to_u64(); let hu = f.h.to_u64()
+    let rx = spec.radius_x; let ry = spec.radius_y
     if wu == 0u64 || hu == 0u64 || !(rx > 0.0f32) || !(ry > 0.0f32) { return }
-    let fe = if feather_px > 0.0f32 { feather_px } else { 0.0f32 }
+    let fe = if spec.feather_px > 0.0f32 { spec.feather_px } else { 0.0f32 }
     let hf = fe * 0.5f32
     let rmax = std.num.max<f32>(rx, ry) + hf + 1.0f32
-    let x0 = std.num.clamp<f32>(std.f32.floor(cx - rmax), 0.0f32, f.w.to_f32()).to_u64()
-    let x1 = std.num.clamp<f32>(std.f32.ceil(cx + rmax), 0.0f32, f.w.to_f32()).to_u64()
-    let y0 = std.num.clamp<f32>(std.f32.floor(cy - rmax), 0.0f32, f.h.to_f32()).to_u64()
-    let y1 = std.num.clamp<f32>(std.f32.ceil(cy + rmax), 0.0f32, f.h.to_f32()).to_u64()
-    let ca = std.f32.cos(tex2d_finite_or(angle_rad, 0.0f32))
-    let sa = std.f32.sin(tex2d_finite_or(angle_rad, 0.0f32))
+    let x0 = std.num.clamp<f32>(std.f32.floor(spec.center_x - rmax), 0.0f32, f.w.to_f32()).to_u64()
+    let x1 = std.num.clamp<f32>(std.f32.ceil(spec.center_x + rmax), 0.0f32, f.w.to_f32()).to_u64()
+    let y0 = std.num.clamp<f32>(std.f32.floor(spec.center_y - rmax), 0.0f32, f.h.to_f32()).to_u64()
+    let y1 = std.num.clamp<f32>(std.f32.ceil(spec.center_y + rmax), 0.0f32, f.h.to_f32()).to_u64()
+    let ca = std.f32.cos(tex2d_finite_or(spec.angle_rad, 0.0f32))
+    let sa = std.f32.sin(tex2d_finite_or(spec.angle_rad, 0.0f32))
     let inv_rx = 1.0f32 / rx; let inv_ry = 1.0f32 / ry
     let dst = f.data.view_of_mut()
     for y in y0..y1 {
-        let dy = y.to_f32() + 0.5f32 - cy
+        let dy = y.to_f32() + 0.5f32 - spec.center_y
         let row = y * wu
         for x in x0..x1 {
-            let dx = x.to_f32() + 0.5f32 - cx
+            let dx = x.to_f32() + 0.5f32 - spec.center_x
             let lx = dx * ca + dy * sa
             let ly = -dx * sa + dy * ca
             // First-order signed distance approximation (Quilez): k0 * (k0 - 1) / k1.
@@ -581,17 +468,15 @@ pub fn Field2D.draw_ellipse(
             let cov = 1.0f32 - tex2d_smoothstep_scalar(-hf, hf, sd)
             if cov > 0.0f32 {
                 let idx = row + x
-                dst[idx] = dst[idx] + (value - dst[idx]) * cov
+                dst[idx] = dst[idx] + (spec.value - dst[idx]) * cov
             }
         }
     }
 }
 
-/// Paint an axis-aligned soft-AA rectangle `[x, x + rw] x [y, y + rh]` (pixel coords),
-/// blending toward `value`.
-pub fn Field2D.draw_rect(
-    mut f: Field2D, rx: f32, ry: f32, rw: f32, rh: f32, feather_px: f32, value: f32,
-) {
+/// Paint an axis-aligned soft-AA rectangle `rect` (pixel coords), blending toward `value`.
+pub fn Field2D.draw_rect(mut f: Field2D, rect: ui.Rect, feather_px: f32, value: f32) {
+    let rx = rect.x; let ry = rect.y; let rw = rect.w; let rh = rect.h
     let wu = f.w.to_u64(); let hu = f.h.to_u64()
     if wu == 0u64 || hu == 0u64 || !(rw > 0.0f32) || !(rh > 0.0f32) { return }
     let fe = if feather_px > 0.0f32 { feather_px } else { 0.0f32 }
@@ -629,7 +514,7 @@ pub fn vignette(w: u32, h: u32, inner: f32, outer: f32, strength: f32) -> Field2
     if n == 0u64 { return Field2D.zeros(w, h) }
     let inv_w = 2.0f32 / w.to_f32()
     let inv_h = 2.0f32 / h.to_f32()
-    let s = tex2d_clamp01_safe(strength)
+    let s = ui.clamp01(strength)
     let out = Vec.with_capacity<f32>(n)
     for y in 0u64..hu {
         let ny = (y.to_f32() + 0.5f32) * inv_h - 1.0f32

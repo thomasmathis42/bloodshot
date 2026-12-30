@@ -78,7 +78,7 @@ priv fn proj_ft_wraps_breaklong(mut spots: Vec<ProjFtSpot>, words: [ProjFtWord],
     }
     let order: Vec<u64> = []
     for i in 0..spots.len() { order.push(i) }
-    order.sort_by(|a: u64, b: u64| -> Ordering { proj_ft_spot_order(a, b, spots.view_of()) })
+    order.sort_by { a: u64, b: u64 => proj_ft_spot_order(a, b, spots.view_of()) }
     let rebuilt: Vec<ProjFtSpot> = []
     for oi in 0..order.len() {
         let k = order[oi]
@@ -122,11 +122,11 @@ priv fn proj_ft_sizes(ceiling: f64, floor: PJson) -> Vec<ProjFtSize> fails { Pro
     }
     let order: Vec<u64> = []
     for i in 0..items.len() { order.push(i) }
-    order.sort_by(|a: u64, b: u64| -> Ordering {
+    order.sort_by { a: u64, b: u64 =>
         let va = items[a].val
         let vb = items[b].val
         if va > vb { Ordering.Less } else if va < vb { Ordering.Greater } else { Ordering.Equal }
-    })
+    }
     let out: Vec<ProjFtSize> = []
     for oi in 0..order.len() {
         let idx = order[oi]
@@ -239,9 +239,7 @@ priv fn proj_ft_place(source: PJson, row: PJson, box: PJson, place: str) -> PJso
         return PJson.Obj(move e)
     }
     let size_f = pjson_as_f64(pjson_get(source, "size") ?? PJson.Int(64)) ?? 64.0
-    let natural = size_f * 16.0 / 13.0
-    let lines = pjson_get_i64(row, "lines") ?? 1
-    let height = if lines == 1 { if natural < h { natural } else { h } } else { natural }
+    let height = text_run_box_height(size_f)
     let ascent = pjson_as_f64(pjson_get(row, "ascent") ?? PJson.Float(0.0)) ?? 0.0
     let descent = pjson_as_f64(pjson_get(row, "descent") ?? PJson.Float(0.0)) ?? 0.0
     let base_h = (height + ascent - descent) / 2.0

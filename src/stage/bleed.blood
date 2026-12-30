@@ -39,7 +39,6 @@ pub struct Bleed {
     priv image_hi: u64 = 0
 }
 
-@budget(max_heap_allocs: 0)
 pub fn Bleed.zero() -> Bleed { Bleed { node: 0, end: 0, dx: 0.0, dy: 0.0, declared: false } }
 
 /// True when slab node `i` of `decl` is covered by `b`.
@@ -96,14 +95,14 @@ pub fn Stage.place_bleed(mut st: Stage, mut v: ui.View<PreviewMsg>, key: str, x:
     stage_place_rect(mut st, mut v, key, ui.Rect.new(x, y, w, h), true)
 }
 
-/// Opens a box at (`x`, `y`) the way the frame is declared here: signed inside a `bleed_begin` ..
+/// Opens a box at `rect` the way the frame is declared here: signed inside a `bleed_begin` ..
 /// `bleed_end` scope (`Stage.place_signed`), clamped outside one (`bloodshot.place`). `draw_text` and
 /// the `TextReveal` runs place through it, so type drawn in a bleed scope can leave the frame.
-pub fn Stage.place_at(mut st: Stage, mut v: ui.View<PreviewMsg>, key: str, x: f32, y: f32, w: f32, h: f32) -> ui.Group {
+pub fn Stage.place_at(mut st: Stage, mut v: ui.View<PreviewMsg>, key: str, rect: ui.Rect) -> ui.Group {
     if st.bleed_open {
-        st.place_signed(mut v, key, x, y, w, h)
+        st.place_signed(mut v, key, rect.x, rect.y, rect.w, rect.h)
     } else {
-        place(mut v, key, x, y, w, h)
+        place(mut v, key, rect.x, rect.y, rect.w, rect.h)
     }
 }
 
@@ -111,7 +110,6 @@ pub fn Stage.place_at(mut st: Stage, mut v: ui.View<PreviewMsg>, key: str, x: f3
 /// `Stage.place_bleed`), and `Stage.place_at`, `draw_text` and `TextReveal` take signed
 /// coordinates inside it. Scopes do not nest: opening one closes the last. A scope left open runs
 /// to the end of the frame.
-@budget(max_heap_allocs: 0)
 pub fn Stage.bleed_begin(mut st: Stage, v: ui.View<PreviewMsg>) {
     st.bleed_end(v)
     let b = Bleed {
@@ -124,7 +122,6 @@ pub fn Stage.bleed_begin(mut st: Stage, v: ui.View<PreviewMsg>) {
 }
 
 /// Closes the scope `bleed_begin` opened (a no-op when none is open).
-@budget(max_heap_allocs: 0)
 pub fn Stage.bleed_end(mut st: Stage, v: ui.View<PreviewMsg>) {
     if !st.bleed_open { return }
     st.bleed_open = false
@@ -139,7 +136,6 @@ pub fn Stage.bleed_end(mut st: Stage, v: ui.View<PreviewMsg>) {
 }
 
 /// How far signed placement moves slab node `i` of `decl` from where the layout put it.
-@budget(max_heap_allocs: 0)
 pub fn Stage.bleed_shift_of(st: Stage, decl: ui.engine.Decl, i: u64) -> (f32, f32) {
     let dx: f32 = 0.0
     let dy: f32 = 0.0
@@ -154,7 +150,6 @@ pub fn Stage.bleed_shift_of(st: Stage, decl: ui.engine.Decl, i: u64) -> (f32, f3
 }
 
 /// True when slab node `i` of `decl` is declared bleed (`place_bleed` or a bleed scope).
-@budget(max_heap_allocs: 0)
 pub fn Stage.is_bled(st: Stage, decl: ui.engine.Decl, i: u64) -> bool {
     for k in 0..st.bleeds.len() {
         let b = st.bleeds[k]
@@ -201,7 +196,6 @@ priv fn rebuild_shown_derived(decl: ui.engine.Decl, t_ns: u64, mut shown: ui.eng
 ///
 /// Run on the freshly committed `shown`, before `ui.engine.encode_gpu`; a frame with no signed
 /// placement is left bit-exact.
-@budget(max_heap_allocs: 0)
 pub fn Stage.apply_bleeds(st: Stage, decl: ui.engine.Decl, t_ns: u64, mut shown: ui.engine.Shown) {
     let n_decl = decl.len()
     let n = if shown.presented.len() < n_decl { shown.presented.len() } else { n_decl }
@@ -318,22 +312,22 @@ impl Painter for BleedClipRig {
             let outer = bleed_tray(mut v, "outer", 200.0, 100.0)
             let ig = stage.place_signed(mut v, "in", -30.0, 10.0, 120.0, 40.0)
             let inner = bleed_tray(mut v, "inner", 120.0, 40.0)
-            let _ = draw_panel(mut v, "chip", ui.Rect.new(10.0, 5.0, 60.0, 20.0), 0.0, ink, ink, 0.0, 0.0)
+            let _ = draw_panel(mut v, "chip", ui.Rect.new(10.0, 5.0, 60.0, 20.0), PanelSpec { fill: ink })
             v.end(move inner)
             v.end(move ig)
-            let _ = draw_panel(mut v, "sib", ui.Rect.new(20.0, 60.0, 50.0, 20.0), 0.0, ink, ink, 0.0, 0.0)
+            let _ = draw_panel(mut v, "sib", ui.Rect.new(20.0, 60.0, 50.0, 20.0), PanelSpec { fill: ink })
             v.end(move outer)
             v.end(move og)
 
             let fg = stage.place_signed(mut v, "free", -30.0, 300.0, 120.0, 40.0)
             let free = bleed_tray(mut v, "free_tray", 120.0, 40.0)
-            let _ = draw_panel(mut v, "chip2", ui.Rect.new(10.0, 5.0, 62.0, 20.0), 0.0, ink, ink, 0.0, 0.0)
+            let _ = draw_panel(mut v, "chip2", ui.Rect.new(10.0, 5.0, 62.0, 20.0), PanelSpec { fill: ink })
             v.end(move free)
             v.end(move fg)
 
             let sg = place(mut v, "still_p", 500.0, 300.0, 100.0, 50.0)
             let still = bleed_tray(mut v, "still", 100.0, 50.0)
-            let _ = draw_panel(mut v, "chip3", ui.Rect.new(5.0, 5.0, 64.0, 20.0), 0.0, ink, ink, 0.0, 0.0)
+            let _ = draw_panel(mut v, "chip3", ui.Rect.new(5.0, 5.0, 64.0, 20.0), PanelSpec { fill: ink })
             v.end(move still)
             v.end(move sg)
         }

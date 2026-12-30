@@ -1,10 +1,13 @@
 /// Pure-Blood static binary glTF 2.0 (`.glb`) exporter for `Scene3D`.
 /// Exports every `BM_DRAW_INSTANCE` (`kind == 0`) with its column-major affine
 /// transform, deduplicated indexed mesh streams (`POSITION`, `NORMAL`,
-/// `TEXCOORD_0` with V flipped `1 - v`, `UNSIGNED_INT` indices), deduplicated
-/// PBR metallic-roughness materials (with `KHR_materials_emissive_strength`,
-/// `KHR_materials_ior`, `KHR_materials_transmission`, `KHR_materials_volume`,
-/// `KHR_materials_clearcoat` listed strictly when used), and embedded PNG/JPEG
+/// `TEXCOORD_0` with V flipped `1 - v`, optional linear `COLOR_0` `VEC3`/`VEC4`
+/// `FLOAT` for `Paint3D` meshes, `UNSIGNED_INT` indices), deduplicated
+/// PBR metallic-roughness materials (with `alphaMode`/`alphaCutoff`, `occlusionTexture`, plus
+/// `KHR_materials_emissive_strength`, `KHR_materials_ior`, `KHR_materials_transmission`,
+/// `KHR_materials_volume`, `KHR_materials_clearcoat`, `KHR_materials_specular`,
+/// `KHR_materials_sheen`, `KHR_materials_dispersion`, and `KHR_materials_scatter` listed strictly when used),
+/// and embedded PNG/JPEG
 /// images. Empty scenes (0 static instances) emit a minimal spec-valid GLB
 /// containing only the `asset` object in the JSON chunk (no empty arrays, no
 /// BIN chunk). All geometry/stream bounds are validated with typed `ErrorKind.Io`.
@@ -18,24 +21,13 @@ priv const GLBE_MAX_U32: u64 = 0xFFFF_FFFF
 @derive(Copy, Eq)
 priv struct GlbExportStats { nodes: u64, meshes: u64, tris: u64, materials: u64, textures: u64, bytes: u64 }
 @derive(Copy, Eq)
-priv struct GlbeMeshGeom { pos_acc: u64, norm_acc: u64, uv_acc: u64, idx_acc: u64, tri_count: u64 }
+priv struct GlbeMeshGeom { pos_acc: u64, norm_acc: u64, uv_acc: u64, color_acc: Option<u64>, idx_acc: u64, tri_count: u64 }
 @derive(Copy, Eq, Hash)
 priv struct GlbeMeshKey { mesh_id: u32, mat_idx: u64 }
 @derive(Copy, Eq, Hash)
 priv struct GlbeImgKey { role: u8, a: u32, b: u32, c: u32 }
 @derive(Copy, Eq, Hash)
 priv struct GlbeTexKey { image: u64, sampler: i32 }
-
-@derive(Eq, Hash)
-priv struct GlbeMatKey {
-    br: u32, bg: u32, bb: u32, metallic: u32, roughness: u32
-    er: u32, eg: u32, eb: u32, estrength: u32
-    ior: u32, transmission: u32
-    att_r: u32, att_g: u32, att_b: u32, att_dist: u32, thickness: u32
-    clearcoat: u32, coat_rough: u32, normal_scale: u32
-    tex_albedo: i32, tex_mr: i32, tex_normal: i32, tex_coat_normal: i32, tex_emissive: i32
-    double_sided: bool
-}
 
 priv struct GlbJsonSection {
     bytes: std.bytes.Bytes
@@ -60,6 +52,7 @@ priv struct GlbeState {
     mesh_geom: Map<u32, GlbeMeshGeom>, prim_map: Map<GlbeMeshKey, u64>, mat_map: Map<GlbeMatKey, u64>
     img_map: Map<GlbeImgKey, u64>, tex_map: Map<GlbeTexKey, u64>, sampler_map: Map<u8, u64>
     ext_emit: bool, ext_ior: bool, ext_trans: bool, ext_vol: bool, ext_coat: bool
+    ext_spec: bool, ext_sheen: bool, ext_disp: bool, ext_scatter: bool
 }
 
 priv fn glbe_new() -> GlbeState {
@@ -72,6 +65,7 @@ priv fn glbe_new() -> GlbeState {
         mesh_geom: Map.new(), prim_map: Map.new(), mat_map: Map.new()
         img_map: Map.new(), tex_map: Map.new(), sampler_map: Map.new()
         ext_emit: false, ext_ior: false, ext_trans: false, ext_vol: false, ext_coat: false
+        ext_spec: false, ext_sheen: false, ext_disp: false, ext_scatter: false
     }
 }
 
@@ -310,6 +304,11 @@ priv fn glbe_mesh_geom(mut st: GlbeState, geom: Geometry3D, mesh_id: u32) -> Glb
     if v_count == 0 || v_start > total_v || v_count > total_v - v_start {
         fail err(ErrorKind.Io, "glb: mesh $mesh_id vertex span out of bounds")
     }
+    let has_paint = (tag & SPAN_PAINT) != 0u32
+    let pose_v = if (tag & SPAN_MOVING) != 0u32 { v_count * 2 } else { v_count }
+    if has_paint && pose_v + v_count > total_v - v_start {
+        fail err(ErrorKind.Io, "glb: mesh $mesh_id paint span out of bounds")
+    }
     if i_count == 0 || i_count % 3 != 0 || i_start > geom.indices.len() || i_count > geom.indices.len() - i_start {
         fail err(ErrorKind.Io, "glb: mesh $mesh_id index span out of bounds")
     }
@@ -319,11 +318,20 @@ priv fn glbe_mesh_geom(mut st: GlbeState, geom: Geometry3D, mesh_id: u32) -> Glb
             fail err(ErrorKind.Io, "glb: mesh $mesh_id triangle index out of bounds")
         }
     }
+    let p_start = v_start + pose_v
+    let has_color_alpha = false
+    if has_paint {
+        for i in 0..v_count {
+            if geom.vertices[(p_start + i) * 8 + 7] >= 2.0f32 { has_color_alpha = true; break }
+        }
+    }
     glbe_pad4(mut st.bin, 0u8)
     let v_off = st.bin.len()
     let v_bytes = v_count * 32
+    let c_stride: u64 = if has_color_alpha { 16u64 } else { 12u64 }
+    let c_bytes = if has_paint { v_count * c_stride } else { 0u64 }
     let i_bytes = i_count * 4
-    st.bin.reserve(v_bytes + i_bytes)
+    st.bin.reserve(v_bytes + c_bytes + i_bytes)
     let mn = [0.0f32; 3]
     let mx = [0.0f32; 3]
     for i in 0..v_count {
@@ -355,153 +363,44 @@ priv fn glbe_mesh_geom(mut st: GlbeState, geom: Geometry3D, mesh_id: u32) -> Glb
         // Mirror gltf3d.blood import (1 - v) between OBJ bottom-left and glTF top-left UVs.
         st.bin.push_u32_le(u.to_bits()); st.bin.push_u32_le((1.0f32 - v).to_bits())
     }
+    let c_off = st.bin.len()
+    if has_paint {
+        // Paint3D stores linear RGB tint in words 0..2 and optional vertex alpha
+        // as `2.0 + alpha` in word 7 of each 8-float record after the pose block(s).
+        for i in 0..v_count {
+            let f = (p_start + i) * 8
+            let r = geom.vertices[f]
+            let g = geom.vertices[f + 1]
+            let b = geom.vertices[f + 2]
+            if !glb_unit(r) || !glb_unit(g) || !glb_unit(b) {
+                fail err(ErrorKind.Io, "glb: mesh $mesh_id vertex color outside [0, 1]")
+            }
+            st.bin.push_u32_le(glbe_bits(r))
+            st.bin.push_u32_le(glbe_bits(g))
+            st.bin.push_u32_le(glbe_bits(b))
+            if has_color_alpha {
+                let w7 = geom.vertices[f + 7]
+                let a = if w7 >= 2.0f32 { ui.clamp01(w7 - 2.0f32) } else { 1.0f32 }
+                st.bin.push_u32_le(glbe_bits(a))
+            }
+        }
+    }
     let i_off = st.bin.len()
     for j in 0..i_count { st.bin.push_u32_le(geom.indices[i_start + j]) }
     let v_view = glbe_add_view(mut st, v_off, v_bytes, 32, 34962)
+    let c_view: Option<u64> = if has_paint { .Some(glbe_add_view(mut st, c_off, c_bytes, 0, 34962)) } else { .None }
     let i_view = glbe_add_view(mut st, i_off, i_bytes, 0, 34963)
-    let g = GlbeMeshGeom {
-        pos_acc: glbe_add_pos_acc(mut st, v_view, v_count, mn, mx)
-        norm_acc: glbe_add_acc(mut st, GlbeAccSpec { view: v_view, off: 12, comp: 5126, count: v_count }, "VEC3")
-        uv_acc: glbe_add_acc(mut st, GlbeAccSpec { view: v_view, off: 24, comp: 5126, count: v_count }, "VEC2")
-        idx_acc: glbe_add_acc(mut st, GlbeAccSpec { view: i_view, off: 0, comp: 5125, count: i_count }, "SCALAR")
-        tri_count: i_count / 3
-    }
+    let pos_acc = glbe_add_pos_acc(mut st, v_view, v_count, mn, mx)
+    let norm_acc = glbe_add_acc(mut st, GlbeAccSpec { view: v_view, off: 12, comp: 5126, count: v_count }, "VEC3")
+    let uv_acc = glbe_add_acc(mut st, GlbeAccSpec { view: v_view, off: 24, comp: 5126, count: v_count }, "VEC2")
+    let color_acc: Option<u64> = if c_view is .Some(cv) {
+        let c_kind = if has_color_alpha { "VEC4" } else { "VEC3" }
+        .Some(glbe_add_acc(mut st, GlbeAccSpec { view: cv, off: 0, comp: 5126, count: v_count }, c_kind))
+    } else { .None }
+    let idx_acc = glbe_add_acc(mut st, GlbeAccSpec { view: i_view, off: 0, comp: 5125, count: i_count }, "SCALAR")
+    let g = GlbeMeshGeom { pos_acc, norm_acc, uv_acc, color_acc, idx_acc, tri_count: i_count / 3 }
     st.mesh_geom.insert(mesh_id, g)
     g
-}
-
-priv fn glbe_material(
-    mut st: GlbeState, p: [f32], base: u64, maps: [u32], recs: [GlbeMapRec],
-) -> u64 fails { Error } {
-    let mc = recs.len()
-    let flip_y = glbe_finite(p[base + INST_NORMAL_Y_SIGN]) < 0.0f32
-    let b_albedo = glbe_unpack_bind(p[base + INST_ALBEDO_MAP], mc)?
-    let b_normal = glbe_unpack_bind(p[base + INST_NORMAL_MAP], mc)?
-    let b_coat_normal = glbe_unpack_bind(p[base + INST_COAT_NORMAL_MAP], mc)?
-    let b_rough = glbe_unpack_bind(p[base + INST_ROUGHNESS_MAP], mc)?
-    let b_mr = glbe_unpack_bind(p[base + INST_MR_MAP], mc)?
-    let b_emissive = glbe_unpack_bind(p[base + INST_EMISSIVE_MAP], mc)?
-    let b_metal = glbe_unpack_bind(p[base + INST_METALLIC_MAP], mc)?
-    let tex_albedo = glbe_bind_tex(mut st, maps, recs, GlbeTexSpec { bind: b_albedo, allow_slope: false, flip_y: false })?
-    let tex_normal = glbe_bind_tex(mut st, maps, recs, GlbeTexSpec { bind: b_normal, allow_slope: true, flip_y })?
-    let tex_coat_normal = glbe_bind_tex(mut st, maps, recs, GlbeTexSpec { bind: b_coat_normal, allow_slope: true, flip_y })?
-    let tex_emissive = glbe_bind_tex(mut st, maps, recs, GlbeTexSpec { bind: b_emissive, allow_slope: false, flip_y: false })?
-    let tex_mr = glbe_bind_orm(mut st, maps, recs, GlbeOrmSpec { rough: b_rough, metal: b_metal, mr: b_mr })?
-
-    let br = ui.clamp01(glbe_finite(p[base + INST_ALBEDO]))
-    let bg = ui.clamp01(glbe_finite(p[base + INST_ALBEDO + 1]))
-    let bb = ui.clamp01(glbe_finite(p[base + INST_ALBEDO + 2]))
-    let roughness = ui.clamp01(glbe_finite(p[base + INST_ROUGHNESS]))
-    let metallic = ui.clamp01(glbe_finite(p[base + INST_METALLIC]))
-
-    let er_raw = std.num.max<f32>(0.0f32, glbe_finite(p[base + INST_EMISSION]))
-    let eg_raw = std.num.max<f32>(0.0f32, glbe_finite(p[base + INST_EMISSION + 1]))
-    let eb_raw = std.num.max<f32>(0.0f32, glbe_finite(p[base + INST_EMISSION + 2]))
-    let emax = std.num.max<f32>(er_raw, std.num.max<f32>(eg_raw, eb_raw))
-    let has_estrength = emax > 1.0f32
-    let er = if has_estrength { ui.clamp01(er_raw / emax) } else { er_raw }
-    let eg = if has_estrength { ui.clamp01(eg_raw / emax) } else { eg_raw }
-    let eb = if has_estrength { ui.clamp01(eb_raw / emax) } else { eb_raw }
-    let estrength = if has_estrength { emax } else { 1.0f32 }
-
-    // Scene3D.transmission defaults to 1.0 and is active only when solid ior > 1.0.
-    let solid_ior = glbe_finite(p[base + INST_IOR])
-    let base_ior = glbe_finite(p[base + INST_BASE_IOR])
-    let raw_trans = glbe_finite(p[base + INST_TRANSMISSION])
-    let is_trans = solid_ior > 1.0f32 && raw_trans > 0.0f32
-    let transmission = if is_trans { ui.clamp01(raw_trans) } else { 0.0f32 }
-    let eff_ior = if is_trans { solid_ior } else if base_ior > 1.0f32 { base_ior } else { 1.5f32 }
-    let has_ior = eff_ior > 1.0f32 && std.f32.abs(eff_ior - 1.5f32) > 1.0e-5f32
-    let ior = if has_ior { eff_ior } else { 0.0f32 }
-
-    let sr = std.num.max<f32>(0.0f32, glbe_finite(p[base + INST_SIGMA_A]))
-    let sg = std.num.max<f32>(0.0f32, glbe_finite(p[base + INST_SIGMA_A + 1]))
-    let sb = std.num.max<f32>(0.0f32, glbe_finite(p[base + INST_SIGMA_A + 2]))
-    let smax = std.num.max<f32>(sr, std.num.max<f32>(sg, sb))
-    let thin = std.num.max<f32>(0.0f32, glbe_finite(p[base + INST_THIN_THICKNESS]))
-    let has_vol = is_trans && smax > 0.0f32
-    let att_dist = if has_vol { if smax > 1.0f32 { 1.0f32 / smax } else { 1.0f32 } } else { 0.0f32 }
-    let att_r = if has_vol { ui.clamp01(std.f32.exp(-sr * att_dist)) } else { 0.0f32 }
-    let att_g = if has_vol { ui.clamp01(std.f32.exp(-sg * att_dist)) } else { 0.0f32 }
-    let att_b = if has_vol { ui.clamp01(std.f32.exp(-sb * att_dist)) } else { 0.0f32 }
-    let thickness = if has_vol { if thin > 0.0f32 { thin } else { 1.0f32 } } else { 0.0f32 }
-
-    let clearcoat = ui.clamp01(glbe_finite(p[base + INST_CLEARCOAT]))
-    let has_coat = clearcoat > 0.0f32 || tex_coat_normal >= 0i32
-    let coat_rough = if has_coat { ui.clamp01(glbe_finite(p[base + INST_COAT_ROUGHNESS])) } else { 0.0f32 }
-    let ns_raw = p[base + INST_NORMAL_STRENGTH]
-    let normal_scale = if (tex_normal >= 0i32 || tex_coat_normal >= 0i32) && std.f32.is_finite(ns_raw) { ns_raw } else { 1.0f32 }
-    let double_sided = thin > 0.0f32
-
-    let key = GlbeMatKey {
-        br: glbe_bits(br), bg: glbe_bits(bg), bb: glbe_bits(bb)
-        metallic: glbe_bits(metallic), roughness: glbe_bits(roughness)
-        er: glbe_bits(er), eg: glbe_bits(eg), eb: glbe_bits(eb), estrength: glbe_bits(estrength)
-        ior: glbe_bits(ior), transmission: glbe_bits(transmission)
-        att_r: glbe_bits(att_r), att_g: glbe_bits(att_g), att_b: glbe_bits(att_b)
-        att_dist: glbe_bits(att_dist), thickness: glbe_bits(thickness)
-        clearcoat: glbe_bits(clearcoat), coat_rough: glbe_bits(coat_rough)
-        normal_scale: glbe_bits(normal_scale)
-        tex_albedo, tex_mr, tex_normal, tex_coat_normal, tex_emissive, double_sided
-    }
-    if st.mat_map.get_cloned(key) is .Some(id) { return id }
-
-    let id = st.materials.next_entry()
-    glbe_k_f32(mut st.materials.bytes, "{\"pbrMetallicRoughness\":{\"baseColorFactor\":[", br)
-    glbe_k_f32(mut st.materials.bytes, ",", bg); glbe_k_f32(mut st.materials.bytes, ",", bb)
-    glbe_k_f32(mut st.materials.bytes, ",1],\"metallicFactor\":", metallic)
-    glbe_k_f32(mut st.materials.bytes, ",\"roughnessFactor\":", roughness)
-    glbe_tex_ref(mut st.materials.bytes, ",\"baseColorTexture\":{\"index\":", tex_albedo)
-    glbe_tex_ref(mut st.materials.bytes, ",\"metallicRoughnessTexture\":{\"index\":", tex_mr)
-    st.materials.bytes.push_byte('}')
-    if tex_normal >= 0i32 {
-        glbe_k_u64(mut st.materials.bytes, ",\"normalTexture\":{\"index\":", tex_normal.to_u64())
-        if normal_scale != 1.0f32 { glbe_k_f32(mut st.materials.bytes, ",\"scale\":", normal_scale) }
-        st.materials.bytes.push_byte('}')
-    }
-    glbe_tex_ref(mut st.materials.bytes, ",\"emissiveTexture\":{\"index\":", tex_emissive)
-    if emax > 0.0f32 { st.materials.bytes.push_str(",\"emissiveFactor\":"); glbe_vec3(mut st.materials.bytes, er, eg, eb) }
-    if double_sided { st.materials.bytes.push_str(",\"doubleSided\":true") }
-    if has_estrength || has_ior || is_trans || has_vol || has_coat {
-        st.materials.bytes.push_str(",\"extensions\":{")
-        let n_ext: u64 = 0
-        if has_estrength {
-            st.ext_emit = true; glbe_sep(mut st.materials.bytes, n_ext); n_ext += 1
-            glbe_k_f32(mut st.materials.bytes, "\"KHR_materials_emissive_strength\":{\"emissiveStrength\":", estrength)
-            st.materials.bytes.push_byte('}')
-        }
-        if has_ior {
-            st.ext_ior = true; glbe_sep(mut st.materials.bytes, n_ext); n_ext += 1
-            glbe_k_f32(mut st.materials.bytes, "\"KHR_materials_ior\":{\"ior\":", eff_ior); st.materials.bytes.push_byte('}')
-        }
-        if is_trans {
-            st.ext_trans = true; glbe_sep(mut st.materials.bytes, n_ext); n_ext += 1
-            glbe_k_f32(mut st.materials.bytes, "\"KHR_materials_transmission\":{\"transmissionFactor\":", transmission)
-            st.materials.bytes.push_byte('}')
-        }
-        if has_vol {
-            st.ext_vol = true; glbe_sep(mut st.materials.bytes, n_ext); n_ext += 1
-            glbe_k_f32(mut st.materials.bytes, "\"KHR_materials_volume\":{\"thicknessFactor\":", thickness)
-            glbe_k_f32(mut st.materials.bytes, ",\"attenuationDistance\":", att_dist)
-            st.materials.bytes.push_str(",\"attenuationColor\":"); glbe_vec3(mut st.materials.bytes, att_r, att_g, att_b)
-            st.materials.bytes.push_byte('}')
-        }
-        if has_coat {
-            st.ext_coat = true; glbe_sep(mut st.materials.bytes, n_ext)
-            glbe_k_f32(mut st.materials.bytes, "\"KHR_materials_clearcoat\":{\"clearcoatFactor\":", clearcoat)
-            glbe_k_f32(mut st.materials.bytes, ",\"clearcoatRoughnessFactor\":", coat_rough)
-            if tex_coat_normal >= 0i32 {
-                glbe_k_u64(mut st.materials.bytes, ",\"clearcoatNormalTexture\":{\"index\":", tex_coat_normal.to_u64())
-                if normal_scale != 1.0f32 { glbe_k_f32(mut st.materials.bytes, ",\"scale\":", normal_scale) }
-                st.materials.bytes.push_byte('}')
-            }
-            st.materials.bytes.push_byte('}')
-        }
-        st.materials.bytes.push_byte('}')
-    }
-    st.materials.bytes.push_byte('}')
-    st.mat_map.insert(move key, id)
-    id
 }
 
 priv fn glbe_mesh_entry(mut st: GlbeState, mesh_id: u32, mat_idx: u64, g: GlbeMeshGeom) -> u64 {
@@ -512,6 +411,7 @@ priv fn glbe_mesh_entry(mut st: GlbeState, mesh_id: u32, mat_idx: u64, g: GlbeMe
     glbe_k_u64(mut st.meshes.bytes, "\",\"primitives\":[{\"attributes\":{\"POSITION\":", g.pos_acc)
     glbe_k_u64(mut st.meshes.bytes, ",\"NORMAL\":", g.norm_acc)
     glbe_k_u64(mut st.meshes.bytes, ",\"TEXCOORD_0\":", g.uv_acc)
+    if g.color_acc is .Some(c_acc) { glbe_k_u64(mut st.meshes.bytes, ",\"COLOR_0\":", c_acc) }
     glbe_k_u64(mut st.meshes.bytes, "},\"indices\":", g.idx_acc)
     glbe_k_u64(mut st.meshes.bytes, ",\"material\":", mat_idx)
     st.meshes.bytes.push_str("}]}")
@@ -549,6 +449,7 @@ priv fn export_scene_glb_stats(geom: Geometry3D, scene: Scene3D) -> (Vec<u8>, Gl
     let mesh_count = geom.spans.len() / 4
     let inst_count = if n_params == 0 { 0u64 } else { (n_params - CAM_WORDS) / INST_WORDS }
     let p = scene.params.view_of()
+    let name_at: u64 = 0
     for k in 0..inst_count {
         let base = CAM_WORDS + k * INST_WORDS
         if p[base + INST_KIND] != DRAW_KIND_INSTANCE { continue }
@@ -568,11 +469,33 @@ priv fn export_scene_glb_stats(geom: Geometry3D, scene: Scene3D) -> (Vec<u8>, Gl
             }
         }
         let mg = glbe_mesh_geom(mut st, geom, mesh_id)?
-        let mat_idx = glbe_material(mut st, p, base, geom.maps.view_of(), recs.view_of())?
+        let mat_idx = export_glb_material(mut st, p, base, geom.maps.view_of(), recs.view_of())?
         let gltf_mesh = glbe_mesh_entry(mut st, mesh_id, mat_idx, mg)
         let nid = st.nodes.next_entry()
-        glbe_k_u64(mut st.nodes.bytes, "{\"name\":\"part_", nid)
-        glbe_k_u64(mut st.nodes.bytes, "\",\"mesh\":", gltf_mesh)
+        while name_at + 2 < scene.name_spans.len() && scene.name_spans[name_at] < k {
+            name_at += 3
+        }
+        let has_name = name_at + 2 < scene.name_spans.len()
+            && scene.name_spans[name_at] == k
+            && scene.name_spans[name_at + 2] > 0
+        if has_name {
+            let off = scene.name_spans[name_at + 1]
+            let len = scene.name_spans[name_at + 2]
+            if off > scene.name_bytes.len() || len > scene.name_bytes.len() - off {
+                fail err(ErrorKind.Io, "glb: instance name span out of range on instance $k")
+            }
+            let name = try {
+                std.text.from_utf8_slice(scene.name_bytes.view_of()[off..off + len])?
+            } catch {
+                std.Malformed { .. } => fail err(ErrorKind.Io, "glb: invalid UTF-8 in instance name on instance $k")
+            }
+            st.nodes.bytes.push_str("{\"name\":")
+            std.json.push_str_with(mut st.nodes.bytes, name, std.json.PutStrOptions {})
+            glbe_k_u64(mut st.nodes.bytes, ",\"mesh\":", gltf_mesh)
+        } else {
+            glbe_k_u64(mut st.nodes.bytes, "{\"name\":\"part_", nid)
+            glbe_k_u64(mut st.nodes.bytes, "\",\"mesh\":", gltf_mesh)
+        }
         st.nodes.bytes.push_str(",\"matrix\":[")
         for col in 0..4u64 {
             for row in 0..3u64 { glbe_f32(mut st.nodes.bytes, p[base + col * 4 + row]); st.nodes.bytes.push_byte(',') }
@@ -590,16 +513,7 @@ priv fn export_scene_glb_stats(geom: Geometry3D, scene: Scene3D) -> (Vec<u8>, Gl
         let n = glb.len()
         return (move glb, GlbExportStats { nodes: 0, meshes: 0, tris: 0, materials: 0, textures: 0, bytes: n })
     }
-    if st.ext_emit || st.ext_ior || st.ext_trans || st.ext_vol || st.ext_coat {
-        json.push_str(",\"extensionsUsed\":[")
-        let ec: u64 = 0
-        if st.ext_emit { glbe_push_ext(mut json, mut ec, "KHR_materials_emissive_strength") }
-        if st.ext_ior { glbe_push_ext(mut json, mut ec, "KHR_materials_ior") }
-        if st.ext_trans { glbe_push_ext(mut json, mut ec, "KHR_materials_transmission") }
-        if st.ext_vol { glbe_push_ext(mut json, mut ec, "KHR_materials_volume") }
-        if st.ext_coat { glbe_push_ext(mut json, mut ec, "KHR_materials_clearcoat") }
-        json.push_byte(']')
-    }
+    append_glb_extensions_used(mut json, st)
     json.push_str(",\"scene\":0,\"scenes\":[{\"nodes\":[")
     for i in 0..st.nodes.count { glbe_sep(mut json, i); json.push_u64(i) }
     json.push_str("]}]")

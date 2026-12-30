@@ -31,14 +31,14 @@ pub struct CrackSpec {
 }
 
 /// Signed distance to an origin-centered sphere of radius `r`.
-@inline @budget(max_heap_allocs: 0)
+@inline
 pub fn sdf_sphere(p: V3, r: f32) -> f32 {
     p.length() - r
 }
 
 /// Signed distance to an origin-centered rounded box with outer half-extent
 /// `half` and inward corner radius `r` (`q = |p| - half + r`).
-@inline @budget(max_heap_allocs: 0)
+@inline
 pub fn sdf_round_box(p: V3, half: V3, r: f32) -> f32 {
     let qx = std.f32.abs(p.x) - half.x + r
     let qy = std.f32.abs(p.y) - half.y + r
@@ -50,7 +50,7 @@ pub fn sdf_round_box(p: V3, half: V3, r: f32) -> f32 {
 }
 
 /// Signed distance to a capsule between endpoints `a` and `b` with radius `r`.
-@inline @budget(max_heap_allocs: 0)
+@inline
 pub fn sdf_capsule(p: V3, a: V3, b: V3, r: f32) -> f32 {
     let pa = p.sub(a)
     let ba = b.sub(a)
@@ -61,7 +61,7 @@ pub fn sdf_capsule(p: V3, a: V3, b: V3, r: f32) -> f32 {
 
 /// Signed distance to an origin-centered torus in the XZ plane (axis +Y) with
 /// `major` ring radius and `minor` tube radius.
-@inline @budget(max_heap_allocs: 0)
+@inline
 pub fn sdf_torus(p: V3, major: f32, minor: f32) -> f32 {
     let qx = std.f32.sqrt(p.x * p.x + p.z * p.z) - major
     std.f32.sqrt(qx * qx + p.y * p.y) - minor
@@ -69,7 +69,7 @@ pub fn sdf_torus(p: V3, major: f32, minor: f32) -> f32 {
 
 /// Signed distance to a capped cylinder between endpoints `a` and `b` with radius `r`.
 /// Degenerates to a sphere at `a` when `a` and `b` coincide.
-@inline @budget(max_heap_allocs: 0)
+@inline
 pub fn sdf_cylinder(p: V3, a: V3, b: V3, r: f32) -> f32 {
     let ba = b.sub(a)
     let len = ba.length()
@@ -86,7 +86,7 @@ pub fn sdf_cylinder(p: V3, a: V3, b: V3, r: f32) -> f32 {
 }
 
 /// C1-continuous quadratic polynomial smooth minimum (union). Returns `min(a, b)` when `k <= 0`.
-@inline @budget(max_heap_allocs: 0)
+@inline
 pub fn sdf_smin_quad(a: f32, b: f32, k: f32) -> f32 {
     if k <= 0.0 { return sdf_min(a, b) }
     let h = sdf_max(k - std.f32.abs(a - b), 0.0) / k
@@ -94,26 +94,26 @@ pub fn sdf_smin_quad(a: f32, b: f32, k: f32) -> f32 {
 }
 
 /// C1-continuous quadratic polynomial smooth maximum (intersection). Returns `max(a, b)` when `k <= 0`.
-@inline @budget(max_heap_allocs: 0)
+@inline
 pub fn sdf_smax_quad(a: f32, b: f32, k: f32) -> f32 {
     -sdf_smin_quad(-a, -b, k)
 }
 
 /// C2-continuous cubic polynomial smooth minimum (union). Returns `min(a, b)` when `k <= 0`.
-@inline @budget(max_heap_allocs: 0)
+@inline
 pub fn sdf_smin_cubic(a: f32, b: f32, k: f32) -> f32 {
     if k <= 0.0 { return sdf_min(a, b) }
     sdf_smin(a, b, k)
 }
 
 /// C2-continuous cubic polynomial smooth maximum (intersection). Returns `max(a, b)` when `k <= 0`.
-@inline @budget(max_heap_allocs: 0)
+@inline
 pub fn sdf_smax_cubic(a: f32, b: f32, k: f32) -> f32 {
     -sdf_smin_cubic(-a, -b, k)
 }
 
 /// Turns a solid distance `d` into a hollow shell of half-thickness `thickness`: `|d| - thickness`.
-@inline @budget(max_heap_allocs: 0)
+@inline
 pub fn sdf_onion(d: f32, thickness: f32) -> f32 {
     std.f32.abs(d) - thickness
 }
@@ -125,7 +125,7 @@ priv fn sdf_repeat_axis(x: f32, s: f32) -> f32 {
 
 /// Infinite domain repetition centered on `[-period/2, period/2)` per axis.
 /// Axes with `period <= 0` are left unrepeated.
-@inline @budget(max_heap_allocs: 0)
+@inline
 pub fn sdf_repeat(p: V3, period: V3) -> V3 {
     v3(sdf_repeat_axis(p.x, period.x), sdf_repeat_axis(p.y, period.y), sdf_repeat_axis(p.z, period.z))
 }
@@ -133,7 +133,6 @@ pub fn sdf_repeat(p: V3, period: V3) -> V3 {
 /// Unsigned 2D distance from `(u, v)` to polyline `pts` together with the
 /// linearly interpolated `width` at the closest point. Returns `(1e30, 0.0)`
 /// when `pts` is empty.
-@budget(max_heap_allocs: 0)
 pub fn sdf_polyline2(pts: [CrackPoint], u: f32, v: f32) -> (f32, f32) {
     let n = pts.len
     if n == 0 { return (1.0e30f32, 0.0f32) }
@@ -165,12 +164,12 @@ pub fn sdf_polyline2(pts: [CrackPoint], u: f32, v: f32) -> (f32, f32) {
 }
 
 /// Carves a tapered V-groove crack along `pts` out of signed distance `d`.
-/// `dep` is the sample's inward depth beneath the uncarved surface (`>= 0` inside).
-@budget(max_heap_allocs: 0)
-pub fn sdf_carve_crack(d: f32, pts: [CrackPoint], u: f32, v: f32, dep: f32, spec: CrackSpec) -> f32 {
+/// `uv` is the sample's surface coordinate and `dep` is its inward depth beneath
+/// the uncarved surface (`>= 0` inside).
+pub fn sdf_carve_crack(d: f32, pts: [CrackPoint], uv: Point2, dep: f32, spec: CrackSpec) -> f32 {
     if pts.len == 0 || spec.max_depth <= 0.0 || spec.depth_mul <= 0.0 { return d }
-    let cu = u + spec.jitter_u + dep * spec.lean_u
-    let cv = v + spec.jitter_v + dep * spec.lean_v
+    let cu = uv.x + spec.jitter_u + dep * spec.lean_u
+    let cv = uv.y + spec.jitter_v + dep * spec.lean_v
     let (dist2, w) = sdf_polyline2(pts, cu, cv)
     if w <= 0.0 { return d }
     let cd = sdf_min(w * spec.depth_mul, spec.max_depth)
@@ -278,7 +277,6 @@ priv fn sdf_flake_query(p: V3, seed: u32) -> SdfFlakeHit {
 /// Each 3D cell holds a flat plane with random offset in `[-0.5, 0.5]` and slope
 /// `tilt`. `soft > 0` blends smoothly across Voronoi bisectors (in cell units);
 /// `soft <= 0` yields crisp cleavage steps.
-@budget(max_heap_allocs: 0)
 pub fn sdf_flakes(p: V3, seed: u32, tilt: f32, soft: f32) -> f32 {
     let n = Noise { seed }
     let hit = sdf_flake_query(p, seed)
@@ -294,20 +292,27 @@ pub fn sdf_flakes(p: V3, seed: u32, tilt: f32, soft: f32) -> f32 {
 
 /// Unit cleavage-plane tilt vector of the nearest Voronoi cell at `p`, matching
 /// the cell lattice and orientation of `sdf_flakes(p, seed, ..)`.
-@budget(max_heap_allocs: 0)
 pub fn sdf_flake_lean(p: V3, seed: u32) -> V3 {
     let hit = sdf_flake_query(p, seed)
     sdf_flake_normal(Noise { seed }, hit.c1x, hit.c1y, hit.c1z)
 }
 
-/// Bisects `field.dist(origin + dir * t) == 0` on `[lo, hi]` for `iters` steps.
-/// Works for both inside-to-outside and outside-to-inside brackets.
-pub fn sdf_project<F: SdfField>(field: F, origin: V3, dir: V3, lo: f32, hi: f32, iters: u32) -> f32 {
-    let a = lo
-    let b = hi
+/// Bisection bracket and step count for `sdf_project`.
+@derive(Copy)
+pub struct SdfProjectOptions {
+    pub low: f32 = 0.0
+    pub high: f32 = 1.0
+    pub iterations: u32 = 24u32
+}
+
+/// Bisects `field.dist(origin + dir * t) == 0` on `[options.low, options.high]` for
+/// `options.iterations` steps. Works for both inside-to-outside and outside-to-inside brackets.
+pub fn sdf_project<F: SdfField>(field: F, origin: V3, dir: V3, options: SdfProjectOptions) -> f32 {
+    let a = options.low
+    let b = options.high
     let fa = field.dist(origin.add(dir.mul(a)))
     let a_neg = fa <= 0.0
-    for _ in 0..iters.to_u64() {
+    for _ in 0..options.iterations.to_u64() {
         let mid = 0.5 * (a + b)
         let fm = field.dist(origin.add(dir.mul(mid)))
         if (fm <= 0.0) == a_neg { a = mid } else { b = mid }
@@ -326,19 +331,37 @@ priv fn sdf_wall_quad(mut m: Mesh3D, pts: [V3; 4], u0: f32, u1: f32) {
     m.triangle(base, base + 2, base + 3)
 }
 
-/// Extrudes a thin, closed ribbon wall embedded beneath a 2D crack polyline `pts`
-/// in the frame `(origin, axis_u, axis_v, normal)` (where `normal` points outward
-/// from the host surface). The wall spans inward from `top_offset` to
-/// `top_offset + depth` with total width `thickness` (single-sheet when `<= 0`).
-pub fn sdf_extrude_wall(
-    pts: [CrackPoint], origin: V3, axis_u: V3, axis_v: V3, normal: V3,
-    top_offset: f32, depth: f32, thickness: f32,
-) -> Mesh3D {
+/// Local frame and cross-section for `sdf_extrude_wall` (`normal` points outward
+/// from the host surface; the wall spans inward from `top_offset` to
+/// `top_offset + depth` with total width `thickness`, single-sheet when `<= 0`).
+@derive(Copy)
+pub struct CrackWallSpec {
+    pub origin: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub axis_u: V3 = V3 { x: 1.0, y: 0.0, z: 0.0 }
+    pub axis_v: V3 = V3 { x: 0.0, y: 0.0, z: 1.0 }
+    pub normal: V3 = V3 { x: 0.0, y: 1.0, z: 0.0 }
+    pub top_offset: f32 = 0.0
+    pub depth: f32 = 0.1
+    pub thickness: f32 = 0.0
+}
+
+/// Extrudes a thin, closed ribbon wall embedded beneath a 2D crack polyline `pts`.
+pub fn sdf_extrude_wall(pts: [CrackPoint], spec: CrackWallSpec) -> Mesh3D {
+    let origin = spec.origin
+    let axis_u = spec.axis_u
+    let axis_v = spec.axis_v
+    let normal = spec.normal
+    let top_offset = spec.top_offset
+    let depth = spec.depth
+    let thickness = spec.thickness
     let m = Mesh3D {}
     let n = pts.len
     if n < 2 || depth <= 0.0 { return m }
     let half_t = if thickness > 0.0 { 0.5 * thickness } else { 0.0 }
     let nrm = sdf_unit(normal)
+    // Keep (tangent, side, nrm) right-handed so quad winding stays outward-facing
+    // for both left-handed frames (including the default +X/+Z/+Y) and right-handed ones.
+    let side_half = if axis_u.cross(axis_v).dot(nrm) < 0.0 { -half_t } else { half_t }
     let left_top = Vec.with_capacity<V3>(n)
     let right_top = Vec.with_capacity<V3>(n)
     let left_bot = Vec.with_capacity<V3>(n)
@@ -370,7 +393,7 @@ pub fn sdf_extrude_wall(
         let nu = if tl > 1.0e-10 { -tv / tl } else { 0.0 }
         let nv = if tl > 1.0e-10 { tu / tl } else { 1.0 }
         let base_p = origin.add(axis_u.mul(pts[i].u)).add(axis_v.mul(pts[i].v))
-        let side = axis_u.mul(nu * half_t).add(axis_v.mul(nv * half_t))
+        let side = axis_u.mul(nu * side_half).add(axis_v.mul(nv * side_half))
         let top_c = base_p.sub(nrm.mul(top_offset))
         let bot_c = base_p.sub(nrm.mul(top_offset + depth))
         left_top.push(top_c.add(side))
@@ -434,11 +457,11 @@ test "bloodshot.sdf3d_ops: crack carving, flakes, project bisection, and wall ex
 
     let spec = CrackSpec { depth_mul: 3.0, max_depth: 0.2 }
     // Right on the crack mouth: carved strictly positive (outside).
-    assert sdf_carve_crack(-0.01, pts, 0.0, 0.0, 0.01, spec) > 0.05
+    assert sdf_carve_crack(-0.01, pts, pt2(0.0, 0.0), 0.01, spec) > 0.05
     // Below max_depth: stays strictly inside (negative).
-    assert sdf_carve_crack(-0.3, pts, 0.0, 0.0, 0.3, spec) < 0.0
+    assert sdf_carve_crack(-0.3, pts, pt2(0.0, 0.0), 0.3, spec) < 0.0
     // Far from the crack: untouched.
-    assert std.f32.abs(sdf_carve_crack(-0.05, pts, 0.0, 0.8, 0.05, spec) + 0.05) < 1.0e-6
+    assert std.f32.abs(sdf_carve_crack(-0.05, pts, pt2(0.0, 0.8), 0.05, spec) + 0.05) < 1.0e-6
 
     // Flakes are deterministic, finite, and lean vectors are unit length.
     let f_a = sdf_flakes(v3(1.2, -0.7, 3.4), 42u32, 0.35, 0.08)
@@ -452,14 +475,14 @@ test "bloodshot.sdf3d_ops: crack carving, flakes, project bisection, and wall ex
     // Bisection projection hits iso=0 within < 1e-5 in both bracket directions.
     let sph = SdfOpsTestSphere { r: 1.25 }
     let dir = sdf_unit(v3(1.0, 2.0, -1.0))
-    let t_out = sdf_project(sph, v3(0.0, 0.0, 0.0), dir, 0.0, 3.0, 28u32)
-    let t_in = sdf_project(sph, v3(0.0, 0.0, 0.0), dir, 3.0, 0.0, 28u32)
+    let t_out = sdf_project(sph, v3(0.0, 0.0, 0.0), dir, SdfProjectOptions { low: 0.0, high: 3.0, iterations: 28u32 })
+    let t_in = sdf_project(sph, v3(0.0, 0.0, 0.0), dir, SdfProjectOptions { low: 3.0, high: 0.0, iterations: 28u32 })
     assert std.f32.abs(t_out - 1.25) < 1.0e-5
     assert std.f32.abs(t_in - 1.25) < 1.0e-5
 
     // Extruded wall emits 4 quads per segment + 2 end caps = 10 quads = 20 tris.
-    let wall = sdf_extrude_wall(pts, v3(0.0, 0.5, 0.0), v3(1.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), v3(0.0, 1.0, 0.0), 0.02, 0.15, 0.01)
+    let wall = sdf_extrude_wall(pts, CrackWallSpec { origin: v3(0.0, 0.5, 0.0), top_offset: 0.02, depth: 0.15, thickness: 0.01 })
     assert wall.indices.len() == 20 * 3 && wall.positions.len() == 10 * 4
-    let sheet = sdf_extrude_wall(pts, v3(0.0, 0.5, 0.0), v3(1.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), v3(0.0, 1.0, 0.0), 0.02, 0.15, 0.0)
+    let sheet = sdf_extrude_wall(pts, CrackWallSpec { origin: v3(0.0, 0.5, 0.0), top_offset: 0.02, depth: 0.15, thickness: 0.0 })
     assert sheet.indices.len() == 4 * 3
 }

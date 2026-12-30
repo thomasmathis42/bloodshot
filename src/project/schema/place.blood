@@ -44,8 +44,8 @@ priv fn proj_pl_float_flag(args: [str], mut i: u64, flag: str) -> f64 fails { Pr
 priv fn proj_pl_int_flag(args: [str], mut i: u64, flag: str) -> i64 fails { ProjError } {
     let raw = proj_take_flag_val(args, mut i, flag)?
     try { std.num.parse_i64(raw.trim())? } catch {
-        std.Malformed { .. } => fail proj_delegate("invalid ${flag} value")
-        std.Overflow { .. } => fail proj_delegate("invalid ${flag} value")
+        std.Malformed { .. } => fail project_usage("argument ${flag}: invalid integer value")
+        std.Overflow { .. } => fail project_usage("argument ${flag}: invalid integer value")
     }
 }
 priv fn proj_pl_parse_args(args: [str]) -> ProjPlArgs fails { ProjError } {
@@ -142,10 +142,12 @@ priv fn proj_pl_remap(tracks: [i64], base_track: i64, old: i64) -> i64 {
 priv fn proj_pl_input(path: str, host: PJson) -> (PJson, Vec<ProjPlFont>)
     needs { std.sys.Fs, std.sys.Process, Host } fails { ProjError } {
     let resolved = std.sys.Fs.resolve(path) ?? std.path.normalize_in(std.path.host_flavor(), path)
+    let is_json = check_project_json_path(resolved)?
     let text = try { std.sys.Fs.read_text(resolved)? } catch {
         std.sys.IoError { kind, .. } => fail proj_pl_io_err(kind, resolved)
-        std.Malformed { .. } => fail proj_failed("invalid UTF-8 in file: $resolved")
+        std.Malformed { .. } => fail project_json_utf8_error(resolved, is_json)
     }
+    reject_binary_project_text(resolved, text, is_json)?
     let child = proj_parse_json(text)?
     let shape_ok = pjson_is_obj(child) && pjson_is_obj(pjson_get(child, "media") ?? PJson.Null)
         && pjson_is_arr(pjson_get(child, "clips") ?? PJson.Null)
@@ -299,9 +301,9 @@ priv fn proj_pl_plan(doc: PJson, project_path: str, args: [str]) -> (PJson, bool
         let t = pjson_get_i64(pjson_clone(clips[i]), "track") ?? 0
         if !proj_pl_has_i64(tracks.view_of(), t) { tracks.push(t) }
     }
-    tracks.sort_by(|a: i64, b: i64| -> Ordering {
+    tracks.sort_by { a: i64, b: i64 =>
         if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal }
-    })
+    }
     let track_hi = 65536i64 - tracks.len().to_i64()
     let _ = proj_integer(PJson.Int(track), "track", 0, track_hi)?
 

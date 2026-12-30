@@ -6,8 +6,8 @@
 
 package=bloodshot-bin
 files=(PKGBUILD .SRCINFO)
-ffurl="https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n8.1.3-1018-g945159fc5b-linux64-gpl-shared-8.1.tar.xz"
-ffsha="e74164b65c9ea1487ace76af2c1ff7b3b1476bd4d62bd584b0fd986e0a8f3222"
+ffurl="https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n8.1.3-1018-g945159fc5b-linux64-lgpl-shared-8.1.tar.xz"
+ffsha="179ac9ed630bb93420b17fd21a4c790cf32e10e6a171ea40decff096d103f727"
 : "${AUR_SSH_KEY:?Set AUR_SSH_KEY to the AUR SSH private key}"
 temporary=$(mktemp -d)
 trap 'rm -rf "$temporary"' EXIT

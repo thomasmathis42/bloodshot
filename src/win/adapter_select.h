@@ -95,7 +95,18 @@ static bool win_probe_backend(WinCandidate *out, WGPUInstanceBackend mask,
   if (!adapter) { wgpuInstanceRelease(instance); return false; }
   out->instance = instance;
   out->adapter = adapter;
+  out->backend = backend;
   out->dxc = compiler == WGPUDx12Compiler_Dxc && dxc_path && dxc_path[0];
   win_describe_adapter(out, backend);
   return true;
+}
+
+static bool win_probe_d3d12(WinCandidate *out, char *err, size_t err_cap) {
+  char dxc_path[BS_MEDIA_PATH_MAX];
+  if (win_find_dxc(dxc_path, sizeof dxc_path) &&
+      win_probe_backend(out, WGPUInstanceBackend_DX12, WGPUBackendType_D3D12,
+                        WGPUDx12Compiler_Dxc, dxc_path, err, err_cap))
+    return true;
+  return win_probe_backend(out, WGPUInstanceBackend_DX12, WGPUBackendType_D3D12,
+                           WGPUDx12Compiler_Fxc, NULL, err, err_cap);
 }

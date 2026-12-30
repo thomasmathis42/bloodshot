@@ -8,7 +8,7 @@ Package {
             c_flags: ["-Wall", "-Wextra", "-Werror"]
         }
         macos: Link {
-            c_sources: ["movie_mac.m", "image_mac.m"]
+            c_sources: ["movie_mac.m", "movie_audio_mac.m", "image_mac.m"]
             c_flags: ["-std=c23", "-fobjc-arc"]
             frameworks: [
                 "AVFoundation",
@@ -23,15 +23,9 @@ Package {
         }
         linux: Link {
             c_sources: ["movie.c", "image.c"]
-            c_flags: [
-                "-std=c17",
-                "-DMAGICKCORE_QUANTUM_DEPTH=16",
-                "-I/usr/include/ImageMagick-6",
-                "-I/usr/include/x86_64-linux-gnu/ImageMagick-6",
-                "-DMAGICKCORE_HDRI_ENABLE=0",
-            ]
+            c_flags: ["-std=c17", "-I/usr/include/freetype2"]
             ld_flags: ["-L/usr/local/lib"]
-            libs: ["avformat", "avcodec", "avutil", "avfilter", "MagickWand-6.Q16"]
+            libs: ["avformat", "avcodec", "avutil", "avfilter", "freetype"]
         }
     } }
 }

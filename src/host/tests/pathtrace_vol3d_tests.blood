@@ -80,7 +80,6 @@ priv fn v3d_cube_scene(cube: MeshId, panel: MeshId, mat: Material3D) -> Scene3D 
 }
 
 test "bloodshot.gpu: Medium3D FFI rejects malformed slices, invalid coefficients, and dangling medium_id" {
-    if std.os.target_os() != 1u8 { return }
     provide { Host } {
         assert Host.canvas_mediums([]) == 1
         assert Host.canvas_mediums([0u32, 1u32, 2u32]) == 0
@@ -98,8 +97,13 @@ test "bloodshot.gpu: Medium3D FFI rejects malformed slices, invalid coefficients
         assert Host.canvas_mediums(rec) == 0
 
         rec = medium_pack(Medium3D { volume: VolId { index: 1u32 }, majorant: 5.0 })
-        rec[23] = 1u32 // reserved flags
+        rec[23] = 2u32 // reserved flags
         assert Host.canvas_mediums(rec) == 0
+
+        rec = medium_pack(Medium3D {
+            volume: VolId { index: 1u32 }, majorant: 5.0, light_sampling: true, phase_back_weight: 1.0, phase_back_g: 0.5
+        })
+        assert rec[23] == (1u32 | (255u32 << 8u32) | (128u32 << 16u32))
 
         // Dangling medium_id (1) with empty mediums slice is rejected before tracing.
         let g = Geometry3D {}
@@ -117,7 +121,7 @@ test "bloodshot.gpu: Medium3D FFI rejects malformed slices, invalid coefficients
 }
 
 test "bloodshot.gpu: 32^3 Vol3D heterogeneous solid medium renders glowing/scattering left half with 0 NaNs" {
-    if std.os.target_os() != 1u8 { return }
+    if std.os.target_os() != 1u8 { provide { std.sys.SystemEnv, std.sys.SystemProcess } { if ensure_cpu_trace_child("vol3d")? { return } } }
     provide { Host } {
         let vol = Vol3D.new(32u32, 32u32, 32u32)?
         for z in 0u32..32u32 {
@@ -125,10 +129,10 @@ test "bloodshot.gpu: 32^3 Vol3D heterogeneous solid medium renders glowing/scatt
                 for x in 0u32..32u32 {
                     if x < 16u32 {
                         // Left half: dense scattering + warm internal emission, full mask.
-                        vol.set(x, y, z, 0.85, 0.25, 1.0, 1.0)
+                        vol.set(x, y, z, (0.85, 0.25, 1.0, 1.0))
                     } else {
                         // Right half: completely clear.
-                        vol.set(x, y, z, 0.0, 0.0, 0.0, 0.0)
+                        vol.set(x, y, z, (0.0, 0.0, 0.0, 0.0))
                     }
                 }
             }
@@ -175,6 +179,48 @@ test "bloodshot.gpu: 32^3 Vol3D heterogeneous solid medium renders glowing/scatt
     }
 }
 
+test "bloodshot.gpu: an animated volume may use more than 64 bank records, one per frame" {
+    // Kept macOS-only: 71 sequential Medium3D frames exceed the 15 s CPU test budget.
+    if std.os.target_os() != 1u8 { return }
+    provide { Host } {
+        let g = Geometry3D {}
+        let cube = g.add(v3d_cube())
+        let panel = g.add(Mesh3D.panel())
+        let frames: Vec<VolId> = []
+        for k in 0u32..70u32 {
+            let vol = Vol3D.new(4u32, 4u32, 4u32)?
+            for i in 0u32..64u32 { vol.set(i % 4u32, (i / 4u32) % 4u32, i / 16u32, (0.10 + 0.012 * k.to_f32(), 0.0, 0.0, 1.0)) }
+            frames.push(g.volume(vol, .Rgba8Unorm)?)
+        }
+        let first = 0.0f32
+        for k in [0u64, 1, 69, 0] {
+            // Frames 1..69 fill the 64 slots and push frame 0 out of its slot.
+            let span = if k == 69 { 2u64..70u64 } else { k..(k + 1) }
+            let luma = 0.0f32
+            for i in span {
+                let img = v3d_trace(g, v3d_cube_scene(cube, panel, Material3D {
+                    ior: 1.0, transmission: 1.0
+                    medium: Medium3D { volume: frames[i], majorant: 4.0, sigma_s_scale: 4.0, light_sampling: true }
+                }), V3D_W, V3D_H)?
+                luma = v3d_mean_luma(img, 14u32, 34u32, 10u32, 22u32)
+            }
+            if first == 0.0 { first = luma }
+            if k == 69 { assert luma > first * 1.1 }
+            if k == 0 { assert luma == first }
+        }
+
+        // One frame still holds at most 64.
+        let s = v3d_cube_scene(cube, panel, Material3D {})
+        for k in 0u64..65u64 {
+            s.instance(cube, Transform3D.at(v3(3.0 * k.to_f32(), 0.0, -4.0)), Material3D {
+                ior: 1.0, transmission: 1.0, medium: Medium3D { volume: frames[k], majorant: 4.0 }
+            })
+        }
+        let refused = try { let _ = v3d_trace(g, s, 8u32, 4u32)?; false } catch { Error { .. } => true }
+        assert refused
+    }
+}
+
 priv fn v3d_matte_child() needs { Host } fails { Error } {
     let g = Geometry3D {}
     let sp = g.add(Mesh3D.sphere(0.45, 3))
@@ -191,8 +237,7 @@ priv fn v3d_matte_child() needs { Host } fails { Error } {
 }
 
 test "bloodshot.gpu: BLOODSHOT_AOV=matte exports antialiased RGB coverage for matte_group 1/2/3" {
-    if std.os.target_os() != 1u8 { return }
-    provide { Host, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.os.Libc } {
+    provide { Host, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio } {
         let role = std.sys.Env.var("BLOODSHOT_MATTE_TEST_ROLE") ?? ""
         if role == "child" {
             v3d_matte_child()?
@@ -200,22 +245,26 @@ test "bloodshot.gpu: BLOODSHOT_AOV=matte exports antialiased RGB coverage for ma
         }
         let dir = "target/aov_matte_test"
         std.sys.Fs.make_dir_all("target") ?? ()
-        defer { let _ = aov_rm_dir(dir) }
-        let _ = aov_rm_dir(dir)
+        defer { std.sys.Fs.remove_tree(dir) ?? () }
+        std.sys.Fs.remove_tree(dir) ?? ()
 
-        let exe = std.sys.Process.self_path()?
-        let cmd = std.sys.command("/usr/bin/env")
-        cmd.args = ["-u", "BLOODSHOT_AOV_DIR", "-u", "BLOODSHOT_AOV",
-                    "BLOODSHOT_MATTE_TEST_ROLE=child",
-                    "BLOODSHOT_AOV_DIR=$dir", "BLOODSHOT_AOV=matte", exe.clone()]
-        let i = 0u64
-        loop {
-            match std.sys.Env.arg(i) {
-                .Some(a) => { cmd.args.push(a); i += 1 }
-                .None => break
-            }
+        let out = if std.os.target_os() == 1u8 {
+            reexec_self_with_env(["BLOODSHOT_AOV_DIR", "BLOODSHOT_AOV"], [
+                ("BLOODSHOT_MATTE_TEST_ROLE", "child"),
+                ("BLOODSHOT_AOV_DIR", dir.clone()),
+                ("BLOODSHOT_AOV", "matte"),
+            ])?
+        } else {
+            reexec_self_with_env(
+                ["BLOODSHOT_SPP", "BLOODSHOT_BOUNCES", "BLOODSHOT_ADAPTIVE_ERROR", "BLOODSHOT_AOV_DIR", "BLOODSHOT_AOV"],
+                [
+                    ("BLOODSHOT_TRACE", "cpu"),
+                    ("BLOODSHOT_MATTE_TEST_ROLE", "child"),
+                    ("BLOODSHOT_AOV_DIR", dir.clone()),
+                    ("BLOODSHOT_AOV", "matte"),
+                ],
+            )?
         }
-        let out = std.sys.Process.run_status(cmd)?
         if !(out.status is std.sys.Exit.Code { code: 0u8 }) {
             fail err(ErrorKind.Host, "matte child failed: ${out.stdout} ${out.stderr}")
         }
@@ -247,5 +296,81 @@ test "bloodshot.gpu: BLOODSHOT_AOV=matte exports antialiased RGB coverage for ma
             }
         }
         assert frac_count >= 6u32
+    }
+}
+
+/// A narrow view along -Z through the 2 m cube. At the centre, the mask
+/// from x=7 and the stain from x=8 each have half weight. No single texel
+/// contains both. Integrating the one-texel tent in Z gives 2/129 metres.
+test "bloodshot.gpu: trilinear stain across a volume brick face keeps its full optical depth" {
+    if std.os.target_os() != 1u8 { provide { std.sys.SystemEnv, std.sys.SystemProcess } { if ensure_cpu_trace_child("vol3d")? { return } } }
+    provide { Host, std.sys.SystemStdio } {
+        let g = Geometry3D {}
+        let cube = g.add(v3d_cube())
+        let vol = Vol3D.new(16u32, 9u32, 129u32)?
+        for z in 0u32..vol.nz {
+            for y in 0u32..vol.ny {
+                vol.set(7u32, y, z, (0.0, 0.0, 0.0, 1.0))
+                if z == 8u32 { vol.set(8u32, y, z, (0.0, 1.0, 0.0, 0.0)) }
+            }
+        }
+        for format in [VolFormat3D.Rgba8Unorm, VolFormat3D.Rgba16Float] {
+            let id = g.volume(vol, format)?
+            let base = if format == VolFormat3D.Rgba8Unorm { 0.0f32 } else { 0.05f32 }
+            let s = Scene3D {}
+            s.begin(
+                Camera3D { eye: v3(0.0, 0.0, 2.0), target: v3(0.0, 0.0, 0.0), focus_distance: 2.0, fov_y_deg: 0.1 },
+                Trace3D {
+                    sample_key: .Some(331u64), spp: 256u32, bounces: 2u32, denoise_passes: 0u32
+                    firefly_limit: 0.0, environment: v3(1.0, 1.0, 1.0)
+                },
+            )
+            // With this loose global bound the step budget would run out
+            // well before the sheet. Empty crossings must not cost steps.
+            s.instance(cube, Transform3D {}, Material3D {
+                ior: 1.0, transmission: 1.0
+                medium: Medium3D {
+                    volume: id, majorant: 512.0, max_steps: 128u32
+                    sigma_a_scale: v3(96.0, 64.0, 32.0), sigma_a_base: v3(0.0, base, 2.0 * base)
+                }
+            })
+            let a = v3d_trace(g, s, V3D_W, V3D_H)?
+            let b = v3d_trace(g, s, V3D_W, V3D_H)?
+            for i in 0..a.len() { assert a[i].to_bits() == b[i].to_bits() }
+            let mean = openpbr_mean(a)
+            let want = v3(std.f32.exp(-48.0 / 129.0), std.f32.exp(-32.0 / 129.0 - 2.0 * base), std.f32.exp(-16.0 / 129.0 - 4.0 * base))
+            std.sys.Stdio.eprintln("volume stain: ${mean.x},${mean.y},${mean.z} expected ${want.x},${want.y},${want.z}")
+            assert mean.sub(want).length() < 0.012
+            // Check each side separately: one missing halo clips half the rays.
+            let left = v3d_mean_luma(a, 0u32, V3D_W / 2, 0u32, V3D_H)
+            let right = v3d_mean_luma(a, V3D_W / 2, V3D_W, 0u32, V3D_H)
+            assert std.f32.abs(left - right) < 0.01
+        }
+    }
+}
+
+test "bloodshot.gpu: an emitting edge texel extends past the mapping box inside a clear volume" {
+    if std.os.target_os() != 1u8 { provide { std.sys.SystemEnv, std.sys.SystemProcess } { if ensure_cpu_trace_child("vol3d")? { return } } }
+    provide { Host } {
+        let g = Geometry3D {}
+        let cube = g.add(v3d_cube())
+        let vol = Vol3D.new(1u32, 1u32, 33u32)?
+        vol.set(0u32, 0u32, 32u32, (0.0, 0.0, 1.0, 1.0))
+        let s = Scene3D {}
+        s.begin(
+            Camera3D { eye: v3(0.0, 0.0, 4.0), target: v3(0.0, 0.0, 0.0), focus_distance: 4.0, fov_y_deg: 1.0 },
+            Trace3D { sample_key: .Some(332u64), spp: 128u32, bounces: 2u32, firefly_limit: 0.0 },
+        )
+        s.instance(cube, Transform3D {}, Material3D {
+            ior: 1.0, transmission: 1.0
+            medium: Medium3D {
+                volume: g.volume(vol, .Rgba16Float)?, half_extent: v3(1.0, 1.0, 0.5), majorant: 8.0, emit_scale: 1.0
+            }
+        })
+        // Half a metre clamped to the last texel, half a texel at full
+        // intensity, then a linear ramp squared (filtered B times filtered A).
+        let want = 0.5f32 + (0.5f32 + 1.0f32 / 3.0f32) / 33.0f32
+        let mean = openpbr_mean(v3d_trace(g, s, 32u32, 32u32)?)
+        assert std.f32.abs(mean.x - want) < 0.005
     }
 }

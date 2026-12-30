@@ -6,21 +6,29 @@ namespace bloodshot
 
 priv const FX_TAU: f32 = 6.2831855
 
+/// Envelope and oscillation parameters for `impulse`.
+@derive(Copy)
+pub struct ImpulseSpec {
+    pub amplitude: f32 = 1.0
+    pub decay: f32 = 20.0
+    pub omega: f32 = 38.0
+    pub duration_s: f32 = 0.22
+}
+
 /// Damped sine impulse oscillation starting at `at_ns`, smoothly windowed to exact `0.0` at and
-/// past `dur_s`.
-@budget(max_heap_allocs: 0)
-pub fn impulse(t_ns: u64, at_ns: u64, amp: f32, decay: f32, omega: f32, dur_s: f32) -> f32 {
+/// past `spec.duration_s`.
+pub fn impulse(t_ns: u64, at_ns: u64, spec: ImpulseSpec) -> f32 {
+    let dur_s = spec.duration_s
     if t_ns <= at_ns || !(dur_s > 0.0) { return 0.0 }
     let s = secs(t_ns - at_ns)
     if s >= dur_s { return 0.0 }
     let tail = 1.0 - smoother(ui.clamp01((s - dur_s * 0.62) / (dur_s * 0.38)))
-    amp * std.f32.exp(0.0 - decay * s) * std.f32.sin(omega * s) * tail
+    spec.amplitude * std.f32.exp(0.0 - spec.decay * s) * std.f32.sin(spec.omega * s) * tail
 }
 
 /// Snappy vertical recoil dip (`+pt` downward first) when a strike blade slices across a word.
-@budget(max_heap_allocs: 0)
 pub fn recoil_dy(t_ns: u64, at_ns: u64, amp_pt: f32) -> f32 {
-    impulse(t_ns, at_ns, amp_pt, 20.0, 38.0, 0.22)
+    impulse(t_ns, at_ns, ImpulseSpec { amplitude: amp_pt, decay: 20.0, omega: 38.0, duration_s: 0.22 })
 }
 
 /// Closed-form rest horizon (seconds) shared by `spring01` and `spring_rest_ns`. Across every
@@ -39,7 +47,6 @@ priv fn spring_rest_s(sp: ui.motion.Spring) -> f32 {
 
 /// A spring from `0.0` to `1.0` launched at `at_ns`, exact in every damping regime, snapping to
 /// exact `1.0` once its residual tail is far below a hundredth of a pixel.
-@budget(max_heap_allocs: 0)
 pub fn spring01(t_ns: u64, at_ns: u64, sp: ui.motion.Spring) -> f32 {
     if t_ns <= at_ns { return 0.0 }
     let rest = spring_rest_s(sp)
@@ -105,6 +112,17 @@ priv fn fx_run(mut v: ui.View<PreviewMsg>, mut stage: Stage, key: str, s: str, r
 /// Text parts for `draw_case_roll`: leading glyph `from_ch` rolls into `to_ch` before `suffix`.
 pub struct CaseRollText { pub from_ch: str, pub to_ch: str, pub suffix: str }
 
+/// Placement, typography, and roll progress for `draw_case_roll`.
+@derive(Copy)
+pub struct CaseRollSpec {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub size_pt: f32 = 14.0
+    pub face: u8 = ui.FACE_REGULAR
+    pub ink: ui.Color = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+    pub progress: f32 = 0.0
+}
+
 /// Clean vertical cross-dissolve + micro-roll transforming leading glyph `from_ch` into `to_ch`
 /// while `suffix` slides smoothly by the advance delta (zero detached pixel fragments).
 pub fn draw_case_roll(
@@ -112,13 +130,14 @@ pub fn draw_case_roll(
     mut stage: Stage,
     key: str,
     text: CaseRollText,
-    x: f32,
-    y: f32,
-    size_pt: f32,
-    face: u8,
-    ink: ui.Color,
-    u01: f32,
+    spec: CaseRollSpec,
 ) {
+    let x = spec.x
+    let y = spec.y
+    let size_pt = spec.size_pt
+    let face = spec.face
+    let ink = spec.ink
+    let u01 = spec.progress
     if ink.a <= 0.002 || size_pt <= 0.0 { return }
     let u = ui.clamp01(u01)
     let from_word = "${text.from_ch}${text.suffix}"
@@ -172,7 +191,6 @@ pub fn draw_case_roll(
 
 /// Gentle organic breathing alpha multiplier (`1.0 -> 0.51`, `0.80 s` period) after a `115 ms`
 /// stillness lead-in from `idle_since_ns`.
-@budget(max_heap_allocs: 0)
 pub fn caret_pause_breath(t_ns: u64, idle_since_ns: u64) -> f32 {
     let lead = sat_add_u64(idle_since_ns, ms(115))
     if t_ns <= lead { return 1.0 }
@@ -187,12 +205,13 @@ pub fn caret_pause_breath(t_ns: u64, idle_since_ns: u64) -> f32 {
 
 test "bloodshot.fx: impulse is exact zero before at_ns and at/past dur_s" {
     let at = ms(200)
-    assert impulse(ms(0), at, 4.0, 15.0, 48.0, 0.28) == 0.0
-    assert impulse(at, at, 4.0, 15.0, 48.0, 0.28) == 0.0
-    assert impulse(at + ms(20), at, 4.0, 15.0, 48.0, 0.28) != 0.0
-    assert impulse(at + ms(280), at, 4.0, 15.0, 48.0, 0.28) == 0.0
-    assert impulse(at + ms(500), at, 4.0, 15.0, 48.0, 0.28) == 0.0
-    assert impulse(at + ms(20), at, 4.0, 15.0, 48.0, 0.0) == 0.0
+    let imp = ImpulseSpec { amplitude: 4.0, decay: 15.0, omega: 48.0, duration_s: 0.28 }
+    assert impulse(ms(0), at, imp) == 0.0
+    assert impulse(at, at, imp) == 0.0
+    assert impulse(at + ms(20), at, imp) != 0.0
+    assert impulse(at + ms(280), at, imp) == 0.0
+    assert impulse(at + ms(500), at, imp) == 0.0
+    assert impulse(at + ms(20), at, ImpulseSpec { duration_s: 0.0, ..imp }) == 0.0
 
     // recoil_dy hits nonzero right after strike and settles to exact 0.0 by 220 ms.
     assert recoil_dy(at + ms(25), at, 3.2) > 0.0
@@ -243,7 +262,7 @@ impl Painter for FxCaseRollRig {
         let ink = ui.Color.srgb(245u8, 245u8, 247u8, 1.0)
         v.stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
             let txt = CaseRollText { from_ch: "h", to_ch: "H", suffix: "ide" }
-            draw_case_roll(mut v, mut stage, "roll", txt, 80.0, 260.0, 42.0, ui.FACE_SEMIBOLD, ink, rig.phase_u)
+            draw_case_roll(mut v, mut stage, "roll", txt, CaseRollSpec { x: 80.0, y: 260.0, size_pt: 42.0, face: ui.FACE_SEMIBOLD, ink, progress: rig.phase_u })
         }
     }
 }

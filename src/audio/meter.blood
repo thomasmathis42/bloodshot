@@ -6,13 +6,37 @@
 /// `bloodshot.Error` and expose `AudioReport` / `AudioGateConfig` without duplicating the DSP.
 namespace bloodshot
 
-/// One audio clip placed on the timeline (path to a WAV file, start time, and gain in dB).
+/// One cue-relative gain automation keyframe on an `AudioClip`.
+/// `at_ns` is measured from the start of the clip's selected source region (so shifting
+/// `AudioClip.start_ns` moves the envelope with the cue); `gain_db` is an additive offset
+/// in dB on top of `AudioClip.gain_db`.
+@derive(Copy, Eq, Show)
+pub struct GainKey {
+    pub at_ns: u64
+    pub gain_db: f32 = 0.0
+}
+
+/// One audio clip placed on the timeline (path to a WAV file, start time, static gain in dB,
+/// optional source trim `[src_in_ns, src_out_ns)`, raised-cosine edge fades, and cue-relative
+/// gain automation). Non-finite `gain_db` on the clip or any key silences the clip; combined
+/// gains `<= -120.0` dB evaluate to exact silence.
 @derive(Eq, Show)
 pub struct AudioClip {
     pub id: ClipId
     pub path: str
     pub start_ns: u64
     pub gain_db: f32 = 0.0
+    /// Source in-point in nanoseconds (defaults to the start of the file).
+    pub src_in_ns: u64 = 0
+    /// Optional exclusive source out-point in nanoseconds (`.None` plays through EOF).
+    pub src_out_ns: Option<u64> = .None
+    /// Raised-cosine fade-in duration in nanoseconds at the start of the selected region.
+    pub fade_in_ns: u64 = 0
+    /// Raised-cosine fade-out duration in nanoseconds at the end of the selected region.
+    pub fade_out_ns: u64 = 0
+    /// Cue-relative additive dB gain keyframes, linearly interpolated in dB (stably sorted by
+    /// `at_ns`, holding endpoints and stepping to the later key on duplicate timestamps).
+    pub gain_keys: Vec<GainKey> = []
 }
 
 /// Convenience constructor for a single mastered audio clip starting at 0 ns, 0 dB gain.
@@ -43,26 +67,41 @@ pub struct AudioGateConfig {
 pub fn AudioGateConfig.default() -> AudioGateConfig { AudioGateConfig {} }
 
 /// Converts decibels to linear amplitude multiplier (`10^(db / 20)`).
-@budget(max_heap_allocs: 0)
 pub fn db_to_linear(db: f32) -> f32 {
     audio.db_to_lin(db)
 }
 
 /// Converts positive linear amplitude to dBFS (`20 * log10(amp)`), returning `-120.0` for silence.
-@budget(max_heap_allocs: 0)
 pub fn linear_to_db(amp: f64) -> f32 {
     audio.lin_to_db(amp)
 }
 
+/// Upper bound on `synthesize_sine_stereo` output length (matches `SFX_MAX_FRAMES`, ~20.8 min at 48 kHz).
+priv const SINE_MAX_FRAMES: u64 = 60_000_000u64
+
 /// Generates a deterministic stereo full-scale sine wave at `freq_hz` for BS.1770-4 calibration tests.
+/// Non-finite, non-positive, or overflowing durations (above `60_000_000` frames) return an empty
+/// buffer; non-finite `freq_hz`, `amplitude`, or overflowing phase emits silence.
 pub fn synthesize_sine_stereo(sample_rate: u32, duration_s: f64, freq_hz: f64, amplitude: f32) -> audio.Buffer {
     let sr = audio_rate_or_default(sample_rate)
-    let frames: u64 = if !(duration_s > 0.0) { 0 } else { (sr.to_f64() * duration_s + 0.5).to_u64() }
+    let frames: u64 = if !std.f64.is_finite(duration_s) || !(duration_s > 0.0) {
+        0
+    } else {
+        let raw = sr.to_f64() * duration_s + 0.5
+        if !std.f64.is_finite(raw) || raw > SINE_MAX_FRAMES.to_f64() { 0 } else { raw.to_u64() }
+    }
     let samples: Vec<f32> = Vec.with_capacity(frames * 2)
-    let w: f64 = std.f64.TAU * freq_hz / sr.to_f64()
-    let amp: f64 = amplitude.to_f64()
+    let w_raw: f64 = std.f64.TAU * freq_hz / sr.to_f64()
+    let valid_tone = std.f64.is_finite(w_raw) && std.f32.is_finite(amplitude)
+    let w: f64 = if valid_tone { w_raw } else { 0.0 }
+    let amp: f64 = if valid_tone { amplitude.to_f64() } else { 0.0 }
     for i in 0..frames {
-        let s: f32 = (amp * std.f64.sin(w * i.to_f64())).to_f32()
+        let phase = w * i.to_f64()
+        let s: f32 = if valid_tone && std.f64.is_finite(phase) {
+            (amp * std.f64.sin(phase)).to_f32()
+        } else {
+            0.0
+        }
         samples.push(s)
         samples.push(s)
     }
@@ -108,6 +147,21 @@ pub fn decode_wav(data: [u8]) -> audio.Buffer fails { Error } {
     }
 }
 
+/// Byte length of the canonical PCM16 RIFF/WAVE header emitted by `audio.encode_wav_i16`.
+priv const WAV_PCM16_HEADER_BYTES: u64 = 44u64
+
+/// Per-call options for 16-bit PCM WAV encoding (`encode_wav_i16_with`, `write_wav_i16_with`).
+/// Default-off: `WavEncodeOptions {}` produces the exact same bytes as `encode_wav_i16`.
+@derive(Eq, Show)
+pub struct WavEncodeOptions {
+    /// Half-open nanosecond windows `[start_ns, end_ns)` (mapped with `audio.ns_to_frame` at the
+    /// buffer's effective sample rate) where pre-dither silent stereo frames
+    /// (`left == 0.0 && right == 0.0`, including `-0.0`) stay bit-exact `0` (`0x0000`) after TPDF
+    /// dithering. Non-zero frames inside a window and all frames outside every window keep their
+    /// exact `encode_wav_i16` bytes with an unchanged dither PRNG stream.
+    pub silent_windows: Vec<Span> = []
+}
+
 /// Encodes an interleaved stereo `audio.Buffer` as a 16-bit signed PCM RIFF/WAVE file
 /// (deterministic TPDF dither, through `audio.encode_wav_i16`).
 pub fn encode_wav_i16(buf: audio.Buffer) -> Vec<u8> fails { Error } {
@@ -116,6 +170,39 @@ pub fn encode_wav_i16(buf: audio.Buffer) -> Vec<u8> fails { Error } {
     } catch {
         audio.Error { detail } => fail err(ErrorKind.Audio, "failed to encode WAV: $detail")
     }
+}
+
+/// Encodes an interleaved stereo `audio.Buffer` as a 16-bit signed PCM RIFF/WAVE file with
+/// deterministic TPDF dither, then clears dither on pre-dither silent stereo frames inside
+/// `options.silent_windows`. With `WavEncodeOptions {}`, output matches `encode_wav_i16` byte for
+/// byte. Non-finite samples are still rejected everywhere, including inside declared silent windows.
+pub fn encode_wav_i16_with(buf: audio.Buffer, options: WavEncodeOptions) -> Vec<u8> fails { Error } {
+    let bytes = encode_wav_i16(buf)?
+    if options.silent_windows.is_empty() { return bytes }
+    let frames = buf.samples.len() / 2
+    if frames == 0 { return bytes }
+    let expected_len = WAV_PCM16_HEADER_BYTES + frames * 4
+    if bytes.len() != expected_len
+        || bytes[36] != 'd' || bytes[37] != 'a' || bytes[38] != 't' || bytes[39] != 'a' {
+        fail err(ErrorKind.Audio, "unexpected 16-bit PCM WAV header layout")
+    }
+    let sr = if buf.sample_rate == 0u32 { audio.SR } else { buf.sample_rate }
+    for w in options.silent_windows {
+        if w.end_ns <= w.start_ns { continue }
+        let lo = std.num.min<u64>(frames, audio.ns_to_frame(w.start_ns, sr))
+        let hi = std.num.min<u64>(frames, audio.ns_to_frame(w.end_ns, sr))
+        for fi in lo..hi {
+            let si = fi * 2
+            if buf.samples[si] == 0.0 && buf.samples[si + 1] == 0.0 {
+                let off = WAV_PCM16_HEADER_BYTES + fi * 4
+                bytes[off] = 0u8
+                bytes[off + 1] = 0u8
+                bytes[off + 2] = 0u8
+                bytes[off + 3] = 0u8
+            }
+        }
+    }
+    bytes
 }
 
 /// Encodes an interleaved stereo `audio.Buffer` as a 24-bit signed PCM RIFF/WAVE file

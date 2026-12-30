@@ -3,6 +3,7 @@ namespace bloodshot
 
 test "bloodshot.scene3d_abi: camera (80-float), plume, and burst jet packets match 104-float draw layout" {
     assert INST_WORDS == 104 && INST_CLOSE == 56 && INST_CTL == 72 && INST_MEDIA == 80 && INST_SCATTER == 84
+    assert MAT_EXT_WORDS == 60
     assert INST_FUZZ == 88 && INST_SURFACE == 92 && INST_AUX_MAPS == 96 && INST_SPEC_TINT == 100
     assert INST_ORIGIN == 12 && PLUME_BURST == 35 && PLUME_RESOLUTION == 36 && PLUME_BREAKUP == 37 && PLUME_TRAIL_EXTINCTION == 39
     assert std.mem.size_of<Scene3DCameraAbi>() == CAM_WORDS * 4 && std.mem.align_of<Scene3DCameraAbi>() == 4
@@ -108,7 +109,7 @@ test "bloodshot.scene3d_abi: camera (80-float), plume, and burst jet packets mat
     }
 
     let calm: Vec<f32> = []
-    push_plume_packet(mut calm, panel, Plume3D { burst: 0.0, breakup: 0.9, ..gas })
+    push_plume_packet(mut calm, panel, Plume3D { burst: 0.0, breakup: 0.9, ..gas.clone() })
     assert calm.len() == INST_WORDS && calm[PLUME_BREAKUP] == 0.0
     let idle = Scene3D {}
     idle.burst(panel, Plume3D { age_s: 0.0, shutter_s: 0.0, ..gas }, [jet])

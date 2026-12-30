@@ -4,8 +4,27 @@
 #pragma once
 #include "../gpu/pathtrace_mat_ext_abi.h"
 
+static bool win_scene3d_backend_ok(void) {
+  const char *mode = getenv("BLOODSHOT_TRACE");
+  if (!mode || strcmp(mode, "wgpu") != 0) return true;
+  if (!win_ensure()) {
+    if (!frame.error[0])
+      bs_err_set(frame.error, sizeof frame.error, "cannot initialize the Windows wgpu device");
+    return false;
+  }
+  if (win.fxc) {
+    fail("Scene3D wgpu tracing on D3D12 requires dxcompiler.dll (DXC); FXC cannot compile the path-tracer shader (place dxcompiler.dll on PATH, use Vulkan, or set BLOODSHOT_TRACE=cpu)");
+    return false;
+  }
+  return true;
+}
+
 static uint64_t stage_plate(Input in, const Patch *patch) {
   if (selected) return fail("a project precomp cannot stage Scene3D geometry");
+  if (!win_scene3d_backend_ok()) {
+    frame.film.traced = false;
+    return 0;
+  }
   const float *ep = in.p;
   float *owned = NULL;
   char oerr[160] = {0};
@@ -40,6 +59,7 @@ uint64_t bloodshot_pathtrace_control(
   frame.error[0] = 0;
   if (!out || !w || !h || (uint64_t)w * h > len / 4)
     return fail("invalid Scene3D linear readback size");
+  if (!win_scene3d_backend_ok()) return 0;
   const float *ep = p;
   float *owned = NULL;
   char oerr[160] = {0};
@@ -71,13 +91,11 @@ uint64_t bloodshot_pathtrace_linear_spheres(
     const uint32_t *sp_ext, uint64_t nsp_e,
     const uint32_t *sp_spans, uint64_t nsp_s, const float *sp_mats, uint64_t nsp_m,
     uint32_t w, uint32_t h, float *out, uint64_t len) {
-  if ((nsp_f > 0u && !spheres) || (nsp_e > 0u && !sp_ext) ||
-      (nsp_s > 0u && !sp_spans) || (nsp_m > 0u && !sp_mats) ||
-      (nsp_f % 4u) != 0u || (nsp_s % 2u) != 0u || nsp_s / 2u > UINT64_MAX / 104u ||
-      nsp_m != (nsp_s / 2u) * 104u ||
-      (nsp_e != 0u && (nsp_f / 4u > UINT64_MAX / 8u || nsp_e != (nsp_f / 4u) * 8u)))
-    return fail("invalid Scene3D sphere cloud slices");
-  return bloodshot_pathtrace_control(v, nv, i, ni, s, ns, maps, nm, p, np, w, h, 0, out, len);
+  const char *se = pt_spheres_pending(spheres, nsp_f, sp_ext, nsp_e, sp_spans, nsp_s, sp_mats, nsp_m);
+  if (se) return fail(se);
+  uint64_t ok = bloodshot_pathtrace_control(v, nv, i, ni, s, ns, maps, nm, p, np, w, h, 0, out, len);
+  pt_spheres_clear_pending();
+  return ok;
 }
 uint64_t bloodshot_pathtrace_linear_mat_ext(
     const float *v, uint64_t nv, const uint32_t *i, uint64_t ni,
@@ -85,9 +103,11 @@ uint64_t bloodshot_pathtrace_linear_mat_ext(
     const float *p, uint64_t np, const uint32_t *exts, uint64_t nexts,
     const uint32_t *ext_of_draw, uint64_t ndraws,
     uint32_t w, uint32_t h, float *out, uint64_t len) {
-  if ((nexts > 0u && !exts) || (ndraws > 0u && !ext_of_draw) || (nexts % BS_MAT_EXT_WORDS) != 0u)
-    return fail("invalid Scene3D MatExt slices");
-  return bloodshot_pathtrace_control(v, nv, i, ni, s, ns, maps, nm, p, np, w, h, 0, out, len);
+  const char *me = pt_mat_ext_pending(exts, nexts, ext_of_draw, ndraws);
+  if (me) return fail(me);
+  uint64_t ok = bloodshot_pathtrace_control(v, nv, i, ni, s, ns, maps, nm, p, np, w, h, 0, out, len);
+  pt_mat_ext_clear_pending();
+  return ok;
 }
 uint64_t bloodshot_pathtrace_linear_mediums(
     const float *v, uint64_t nv, const uint32_t *i, uint64_t ni,
@@ -96,10 +116,11 @@ uint64_t bloodshot_pathtrace_linear_mediums(
     const uint32_t *ext_of_draw, uint64_t ndraws,
     const uint32_t *mediums, uint64_t nmed,
     uint32_t w, uint32_t h, float *out, uint64_t len) {
-  if ((nexts > 0u && !exts) || (ndraws > 0u && !ext_of_draw) || (nexts % BS_MAT_EXT_WORDS) != 0u ||
-      (nmed > 0u && !mediums) || (nmed % 24u) != 0u)
-    return fail("invalid Scene3D MatExt/Medium3D slices");
-  return bloodshot_pathtrace_control(v, nv, i, ni, s, ns, maps, nm, p, np, w, h, 0, out, len);
+  const char *mde = pt_mediums_pending(mediums, nmed);
+  if (mde) return fail(mde);
+  uint64_t ok = bloodshot_pathtrace_linear_mat_ext(v, nv, i, ni, s, ns, maps, nm, p, np, exts, nexts, ext_of_draw, ndraws, w, h, out, len);
+  pt_mediums_clear_pending();
+  return ok;
 }
 uint64_t bloodshot_pathtrace_chart(const float *c, uint64_t nc, float *out, uint64_t n) {
   frame.error[0] = 0;

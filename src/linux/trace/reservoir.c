@@ -39,11 +39,12 @@ static void seed_row(void *ptr,unsigned y) {
   unsigned count=w->c[BS_CAM_DI_CANDIDATES];
   Lens lens=ctx->lens;
   for (unsigned x=0;x<e->width;x++) {
+    if (w->alpha) pt_set_coverage_key(hash32(y*e->width+x+(uint32_t)w->c[BS_CAM_SAMPLE_TICK]*0x9e3779b9u));
     Ray r={lens.eye,unit(axis_ray(lens,x+.5f,y+.5f,e->width,e->height))};
     Hit h=pt_hit(w,r,.5f,Primary,0,FLT_MAX);
     if (!found(h)) continue;
     const Material *m=&w->objects[h.id].m;
-    if (m->medium.w>1 || m->finish.w>0 || (!m->pbr.y && peak(m->emit.xyz)>0)) continue;
+    if (m->medium.w>1 || m->finish.w>0 || pt_is_holdout(m) || (!m->pbr.y && peak(m->emit.xyz)>0)) continue;
     Surface s=pt_surface(w,h,r,.5f,2*h.t*lens.slope/e->height,(Axes){lens.right,lens.up,lens.fwd},false,true);
     Lobes l=pt_finish(m,&s,-r.d);
     if (w->c[BS_CAM_PROBE_ITERS] && l.ps>0) l.ps=lerp(l.ps,1-l.pc,pt_probe_weight(w->c,s.p,s.frame.z));
@@ -78,7 +79,9 @@ const char *pt_seed_di(Exposure *e) {
   return NULL;
 }
 V pt_reuse(const Exposure *e,unsigned pixel,const Surface *s,const Lobes *l,float distance,
-           float time,Net n,bool last) {
+           float time,Net n,bool last,V *diff_out,unsigned *group_out) {
+  if (diff_out) *diff_out=rgb(0);
+  if (group_out) *group_out=0u;
   const World *w=e->world;
   unsigned seed=hash32(n.seed+n.sample*2039u+0x3701f5cdu);
   unsigned extras=(unsigned)w->c[BS_CAM_DI_NEIGHBOURS]+1;
@@ -90,9 +93,11 @@ V pt_reuse(const Exposure *e,unsigned pixel,const Surface *s,const Lobes *l,floa
   // Give a fixed guide field finite total influence as SPP rises, without
   // consulting radiance, the selected light or any future sample budget.
   float round=n.sample/e->fields;
-  float reuse=1/(1+sq(hi(0,round-1)*.5f));
+  float decay=1/(1+sq(hi(0,round-1)*.5f));
   // Deterministic cutoff independent of radiance/samples: preserves unbiasedness.
-  if (reuse<1.e-4f) extras=0;
+  if (decay<1.e-4f) extras=0;
+  // Weight seeded reservoirs by their candidate count M against the M=1 fresh draw.
+  float reuse=decay*w->c[BS_CAM_DI_CANDIDATES];
   unsigned code=extras ? support(s,l) : 0;
   float count=0,extra=0;
   for (unsigned j=0;j<=extras;j++) {
@@ -136,5 +141,6 @@ V pt_reuse(const Exposure *e,unsigned pixel,const Surface *s,const Lobes *l,floa
     if (uniform(seed+2)*sum<weight) { pick=fresh; selected=t; }
   }
   if (!(sum>0 && selected>0 && isfinite(sum) && isfinite(selected))) return rgb(0);
-  return pt_connect(w,pick,sum/(count*selected),time,seed+1,s,l);
+  if (group_out) *group_out=pick.group;
+  return pt_connect(w,pick,sum/(count*selected),time,seed+1,s,l,diff_out);
 }

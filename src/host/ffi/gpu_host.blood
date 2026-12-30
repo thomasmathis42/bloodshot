@@ -68,17 +68,25 @@ pub fn pack_shader_pass(
             shaders[i].pack_into(under, mut params)
             match shaders[i].kind {
                 bloodshot.gpu.ShaderKind.Custom { shader_id, .. } => {
-                    let handle = if shader_id >= bloodshot.gpu.SCENE_SHADER_BASE {
+                    let (handle, denoise) = if shader_id >= bloodshot.gpu.SCENE_SHADER_BASE {
                         let idx = (shader_id - bloodshot.gpu.SCENE_SHADER_BASE).to_u64()
                         if idx >= customs.len {
                             fail err(ErrorKind.Host, "scene custom shader $idx is absent from this scene")
                         }
-                        compile_custom_spec(customs[idx])
-                    } else { custom_shader_handle(shader_id) }
+                        (compile_custom_spec(customs[idx]), customs[idx].denoise)
+                    } else {
+                        let want_denoise = match bloodshot.gpu.custom_shader(shader_id) {
+                            Option.Some(spec) => spec.denoise
+                            Option.None => false
+                        }
+                        (custom_shader_handle(shader_id), want_denoise)
+                    }
                     if handle == 0 {
                         fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Custom, "custom shader $shader_id"))
                     }
                     params[at + 7] = handle.to_f32()
+                    // Slot 9 carries custom stamp flags: bit 0 = under, bit 1 = OIDN denoise.
+                    if denoise { params[at + 9] = params[at + 9] + 2.0 }
                 }
                 bloodshot.gpu.ShaderKind.Field { field, .. } => {
                     let id = field.index()
@@ -101,25 +109,31 @@ pub fn pack_shader_pass(
     count.to_u32()
 }
 
-/// Shades the stamps of `shaders` that `pass` draws (`src/gpu/layer.blood`) in place into the tight
-/// BGRA8 frame `bgra` (`w x h` device px at `scale` px per point) on the Metal GPU: the whole flat
-/// frame's (`LayerPass.All`), the base frame's, or one pre-comp layer's into that layer's own
-/// transparent buffer. `params` is reusable packing scratch. Fails, rather than leave stamps out,
-/// when the pass needs more than `GPU_MAX_SHADER_RECTS` rects.
+/// Layer pass and target BGRA8 frame geometry for `shader_apply_pass`.
+@derive(Copy)
+pub struct ShaderPassSpec {
+    pub pass: bloodshot.gpu.LayerPass = bloodshot.gpu.LayerPass.All
+    pub width: u32 = 0u32
+    pub height: u32 = 0u32
+    pub scale: f32 = 1.0
+}
+
+/// Shades the stamps of `shaders` that `spec.pass` draws (`src/gpu/layer.blood`) in place into the
+/// tight BGRA8 frame `bgra` (`spec.width x spec.height` device px at `spec.scale` px per point) on
+/// the Metal GPU: the whole flat frame's (`LayerPass.All`), the base frame's, or one pre-comp
+/// layer's into that layer's own transparent buffer. `params` is reusable packing scratch. Fails,
+/// rather than leave stamps out, when the pass needs more than `GPU_MAX_SHADER_RECTS` rects.
 pub fn shader_apply_pass(
     shaders: [bloodshot.gpu.ShaderInst],
-    pass: bloodshot.gpu.LayerPass,
     layers: [bloodshot.gpu.LayerInst],
+    spec: ShaderPassSpec,
     mut params: Vec<f32>,
     mut bgra: [u8],
-    w: u32,
-    h: u32,
-    scale: f32,
 ) needs { Host } fails { Error } {
     let none: [bloodshot.gpu.FieldSpec; 0] = []
     let no_customs: [bloodshot.gpu.CustomShaderSpec; 0] = []
-    let count = pack_shader_pass(shaders, pass, layers, none, no_customs, mut params)?
-    if count != 0u32 && Host.shader_apply_bgra(mut bgra, w, h, scale, params, count) == 0 {
+    let count = pack_shader_pass(shaders, spec.pass, layers, none, no_customs, mut params)?
+    if count != 0u32 && Host.shader_apply_bgra(mut bgra, spec.width, spec.height, spec.scale, params, count) == 0 {
         fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Shader, "ShaderStamp failed"))
     }
 }
@@ -139,7 +153,7 @@ pub fn layer_composite(
 
 /// Runs MacroLens in place over tight BGRA8 `bgra` (`w x h`), compositing `hud` (same size,
 /// premultiplied, transparent clear) upright on top when `has_hud`.
-pub fn lens_apply(p: LensPose, mut bgra: [u8], hud: [u8], has_hud: bool, w: u32, h: u32) needs { Host } fails { Error } {
+priv fn lens_apply(p: LensPose, mut bgra: [u8], hud: [u8], has_hud: bool, w: u32, h: u32) needs { Host } fails { Error } {
     let params = p.gpu_params(h.to_f32(), has_hud)
     if Host.lens_apply_bgra(mut bgra, hud, w, h, params) == 0 {
         fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Lens, "MacroLens failed"))
@@ -157,12 +171,40 @@ pub fn cinema_apply(g: bloodshot.gpu.CinemaGrade, mut bgra: [u8], w: u32, h: u32
     }
 }
 
-/// Path-traces `s` over `g` into a newly allocated linear RGBA32F buffer of size `w x h`.
+/// Path-traces `s` over `g` into a newly allocated linear RGBA32F buffer of size `w x h`,
+/// forwarding `mat_exts` (including `Medium3D` volumes) or `spheres` side tables when present.
 pub fn trace_size(g: Geometry3D, s: Scene3D, w: u32, h: u32) -> Vec<f32> needs { Host } fails { Error } {
+    let has_mediums = s.mat_exts.mediums.len() > 0
+    let has_mat_ext = s.mat_exts.data.len() > 0
+    let has_spheres = s.spheres.spans.len() > 0
+    if has_spheres && (has_mediums || has_mat_ext) {
+        fail err(ErrorKind.Host, "trace_size cannot combine sphere clouds with material extensions or mediums; use canvas capture")
+    }
     let n = w.to_u64() * h.to_u64() * 4
     let pixels = std.buf.filled<f32>(n, 0.0)
     let rgba = std.buf.slice_mut<f32>(mut pixels, 0, n)
-    if Host.pathtrace_linear(g.vertices, g.indices, g.spans, g.maps, s.params, w, h, mut rgba) == 0 {
+    let ok = if has_mediums {
+        Host.pathtrace_linear_mediums(
+            g.vertices, g.indices, g.spans, g.maps, s.params,
+            s.mat_exts.data, s.mat_exts.ext_of_draw, s.mat_exts.mediums,
+            w, h, mut rgba,
+        )
+    } else if has_mat_ext {
+        Host.pathtrace_linear_mat_ext(
+            g.vertices, g.indices, g.spans, g.maps, s.params,
+            s.mat_exts.data, s.mat_exts.ext_of_draw,
+            w, h, mut rgba,
+        )
+    } else if has_spheres {
+        Host.pathtrace_linear_spheres(
+            g.vertices, g.indices, g.spans, g.maps, s.params,
+            s.spheres.data, s.spheres.ext, s.spheres.spans, s.spheres.materials,
+            w, h, mut rgba,
+        )
+    } else {
+        Host.pathtrace_linear(g.vertices, g.indices, g.spans, g.maps, s.params, w, h, mut rgba)
+    }
+    if ok == 0 {
         fail err(ErrorKind.Host, host_err_text(HostErrorChannel.Canvas, "Scene3D probe failed"))
     }
     rgba.to_vec()

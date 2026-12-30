@@ -3,18 +3,26 @@
 /// card padding asymmetry, and the exact advance of a run set in a registered font (`FaceTable`).
 namespace bloodshot
 
-/// Measure the registered slots belonging to this scene at preflight. The
-/// frame loop sees only these immutable metrics. Built-ins, unbound slots
-/// and glyphs outside the measured alphabet use the supplied text system.
+priv fn empty_exact_run_map() -> Map<str, f32> { Map.new() }
+
+priv fn exact_run_key(face: u8, size_milli: u16, s: str) -> str {
+    "${face}:${size_milli}:$s"
+}
+
+/// Measure the registered slots belonging to this scene at preflight, plus cached
+/// whole-line `exact_advance` measurements for registered-face runs containing glyphs
+/// outside `FaceTable`'s 99-glyph set. Built-ins and unbound slots use the supplied text system.
 pub struct FaceTables {
     /// The user slots measured, in first-use order.
     pub faces: Vec<u8>
     /// `faces[i]`'s table, in the same order.
     pub tables: Vec<FaceTable>
+    /// Cached exact advances (pt) keyed by `exact_run_key` for runs outside `FaceTable.covers`.
+    priv exact: Map<str, f32> = empty_exact_run_map()
 }
 
 pub fn FaceTables.empty() -> FaceTables {
-    FaceTables { faces: [], tables: [] }
+    FaceTables { faces: [], tables: [], exact: Map.new() }
 }
 
 /// Measures every registered slot in `slots`, skipping built-in and unfilled ones, for a root
@@ -39,10 +47,91 @@ pub fn FaceTables.slot(t: FaceTables, face: u8) -> Option<u64> {
     .None
 }
 
+/// Returns the cached whole-line `exact_advance` (pt) for an uncovered registered-face string at
+/// quantized `size_milli` (1/16 pt), measuring and caching it on first sight.
+priv fn FaceTables.exact_uncovered(mut t: FaceTables, face: u8, size_milli: u16, s: str) -> f32 needs { TextHost } {
+    let key = exact_run_key(face, size_milli, s)
+    if t.exact.lookup(key) is .Some(cached) { return cached }
+    let w = exact_advance(s, size_milli.to_f32() / 16.0, face)
+    if std.f32.is_finite(w) && w >= 0.0 {
+        t.exact.insert(move key, w)
+    }
+    w
+}
+
+/// Populates cached whole-line `exact_advance` widths for any registered-face run in `runs`
+/// whose valid UTF-8 text includes a codepoint outside `FaceTable`'s 99-glyph table (such as
+/// `–`, `≈`, or `€`), so `measured_run_w` stays exact instead of falling back to the SF estimate.
+priv fn measure_uncovered_runs(
+    mut t: FaceTables,
+    runs: [ui.engine.TextRun],
+    text_bytes: [u8],
+) needs { TextHost } {
+    if t.faces.is_empty() { return }
+    for ri in 0..runs.len() {
+        let tr = runs[ri]
+        if tr.byte_len == 0u32 { continue }
+        let .Some(si) = t.slot(tr.face) else { continue }
+        let o = tr.byte_off.to_u64()
+        let end = o + tr.byte_len.to_u64()
+        if end > text_bytes.len() { continue }
+        let s = std.text.from_utf8_slice(text_bytes[o..end]) catch { std.Malformed => continue }
+        if t.tables[si].covers(s) { continue }
+        let _ = t.exact_uncovered(tr.face, tr.size_milli, s)
+    }
+}
+
+/// Quantizes `size_pt` to 1/16 pt the same way `ui.engine.text_run` encodes `TextRun.size_milli`.
+priv fn run_size_milli(size_pt: f32) -> u16 {
+    if !(size_pt > 0.0) { return 0u16 }
+    if size_pt >= 4095.9375 { return 65535u16 }
+    let q = std.f32.floor(size_pt * 16.0 + 0.5)
+    if q < 1.0 { 1u16 } else if q >= 65535.0 { 65535u16 } else { q.to_u16() }
+}
+
+/// Replaces `laid.line[ni]` on every text node set in a registered face with that face's own
+/// advance (`FaceTable` for the 99-glyph set, cached `exact_advance` for lines with uncovered
+/// UTF-8 codepoints), returning `true` when any width changed. Keeps `stage_apply_auto_text` in
+/// `verify` aligned with `eval_scene_frame_host_into` and `measured_run_w` without resizing
+/// explicit `View.text_box` nodes or caller-supplied masks.
+priv fn apply_registered_line_widths(
+    decl: ui.engine.Decl,
+    mut tables: FaceTables,
+    mut laid: ui.engine.Laid,
+) -> bool needs { TextHost } {
+    if tables.faces.is_empty() { return false }
+    let n = std.num.min<u64>(decl.len(), std.num.min<u64>(laid.line.len(), decl.font.len()))
+    let bytes = decl.bytes.view_of()
+    let changed = false
+    for ni in 0..n {
+        if !(decl.kind[ni] is ui.engine.Kind.Text) { continue }
+        let len = decl.text_len[ni].to_u64()
+        if len == 0 { continue }
+        let font = decl.font[ni]
+        let .Some(si) = tables.slot(font.face) else { continue }
+        let o = decl.text_at[ni].to_u64()
+        let end = o + len
+        if end > bytes.len { continue }
+        let s = std.text.from_utf8_slice(bytes[o..end]) catch { std.Malformed => continue }
+        let pt = font.effective_pt()
+        let w = if tables.tables[si].covers(s) {
+            tables.tables[si].advance(s, pt)
+        } else {
+            tables.exact_uncovered(font.face, run_size_milli(pt), s)
+        }
+        if std.f32.is_finite(w) && w > 0.0 && laid.line[ni] != w {
+            laid.line[ni] = w
+            changed = true
+        }
+    }
+    changed
+}
+
 /// The advance in points of run `tr`'s text as the renderer draws it: a registered face's own
-/// advances and kerning (its `FaceTable`, no SF estimate, no safety margin) when the caller
-/// measured one, else `text`'s measurement. This is what keeps the verifier honest about a
-/// film's own font instead of inflating its lines by the user-face estimate.
+/// advances and kerning (its `FaceTable`, or a cached `exact_advance` for runs containing glyphs
+/// outside `FaceTable.covers`) when the caller measured one, else `text`'s measurement. This is
+/// what keeps the verifier honest about a film's own font instead of inflating its lines by the
+/// user-face estimate.
 priv fn measured_run_w<T: ui.engine.TextSystem>(
     text: T,
     tr: ui.engine.TextRun,
@@ -57,6 +146,8 @@ priv fn measured_run_w<T: ui.engine.TextSystem>(
             if end <= text_bytes.len() {
                 let s = std.text.from_utf8_lossy(text_bytes.view_of()[o..end])
                 if tables.tables[si].covers(s) { return tables.tables[si].advance(s, pt) }
+                let key = exact_run_key(tr.face, tr.size_milli, s)
+                if tables.exact.lookup(key) is .Some(w) { return w }
             }
         }
     }
@@ -207,6 +298,7 @@ pub fn check_frame_word_collisions(
 ) -> u64 {
     let n = fb.runs.len()
     if n < 2 || run_advs.len < n { return hits.len() }
+    let clips = fb.clips.view_of()
     let active: Vec<RunBox> = Vec.with_capacity(n)
     for i in 0..n {
         let r = fb.runs[i]
@@ -214,7 +306,8 @@ pub fn check_frame_word_collisions(
         let w = run_advs[i]
         if !(w > 1.0) { continue }
         let u = ink_run_rect(r, w)
-        let v = clip_box4(u, r.clip)
+        let .Some(rc) = resolve_run_clip(r, clips) else { continue }
+        let v = clip_box4(u, std.simd.f32x4.from_array(rc))
         if !(v.w > 1.0 && v.h > 1.0) { continue }
         let ov: u64 = if (r.align & 128u8) != 0u8 { 1u64 } else { 0u64 }
         active.push(RunBox {

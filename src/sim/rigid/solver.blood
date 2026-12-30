@@ -27,14 +27,14 @@ priv struct RigidBodyState {
     priv no_collide_group: Option<u32> = .None
     priv sleeping: bool = false
     priv sleep_timer: f32 = 0.0
-    priv colliders: Vec<Collider>
+    priv colliders: Vec<RigidCollider>
     priv aabb: RigidAabb = RigidAabb { min: V3 { x: 0.0, y: 0.0, z: 0.0 }, max: V3 { x: 0.0, y: 0.0, z: 0.0 } }
 }
 
-priv fn compute_compound_inertia(mass: f32, colliders: Vec<Collider>, hulls: Vec<ConvexHull>) -> RigidMat3 {
+priv fn compute_compound_inertia(mass: f32, colliders: Vec<RigidCollider>, hulls: Vec<ConvexHull>) -> RigidMat3 {
     let n = colliders.len()
     if n == 0 || !(mass > 0.0f32) {
-        let i = std.num.max<f32>(mass * 0.1f32, 1.0e-3f32)
+        let i = if mass > 0.0f32 { std.num.max<f32>(mass * 0.1f32, INERTIA_MIN_ABS) } else { INERTIA_FALLBACK }
         return matrix_diag(v3(i, i, i))
     }
     let vols = Vec.with_capacity<f32>(n)
@@ -93,12 +93,7 @@ priv fn rigid_body_from_spec(move spec: BodySpec, hulls: Vec<ConvexHull>) -> Rig
     } else if spec.inertia_tensor is .Some(it) {
         matrix_inverse_inertia(inertia_to_matrix(it))
     } else if spec.inertia is .Some(iv) {
-        let d = v3(
-            std.num.max<f32>(iv.x, 1.0e-4f32),
-            std.num.max<f32>(iv.y, 1.0e-4f32),
-            std.num.max<f32>(iv.z, 1.0e-4f32),
-        )
-        (matrix_diag(d), matrix_diag(v3(1.0f32 / d.x, 1.0f32 / d.y, 1.0f32 / d.z)))
+        matrix_inverse_inertia(matrix_diag(iv))
     } else {
         matrix_inverse_inertia(compute_compound_inertia(mass, spec.colliders, hulls))
     }
@@ -204,6 +199,8 @@ priv struct ContactConstraint {
     priv key: u64
     priv surface: SurfaceKind
     priv init_rel_vel: V3
+    priv cfm_n: f32 = 0.0
+    priv sep_scale: f32 = 1.0
 }
 
 @inline
@@ -211,7 +208,7 @@ priv fn contact_eff_mass(im_a: f32, ii_a: RigidMat3, ra: V3, im_b: f32, ii_b: Ri
     let rna = ra.cross(dir)
     let rnb = rb.cross(dir)
     let k = im_a + im_b + rna.dot(matrix_mul_vec(ii_a, rna)) + rnb.dot(matrix_mul_vec(ii_b, rnb))
-    if k > 1.0e-10f32 { 1.0f32 / k } else { 0.0f32 }
+    if k > 1.0e-10f32 && std.f32.is_finite(k) { 1.0f32 / k } else { 0.0f32 }
 }
 
 priv fn push_contact_constraint(
@@ -222,7 +219,7 @@ priv fn push_contact_constraint(
     dt: f32,
     body_a: u32,
     body_b: Option<u32>,
-    col_a: Collider,
+    col_a: RigidCollider,
     fric_b_scale: f32,
     rest_b_scale: f32,
     key: u64,
@@ -338,7 +335,9 @@ priv fn solve_contacts_velocity(mut contacts: Vec<ContactConstraint>, mut bodies
 
         // Normal impulse (unilateral, jn >= 0).
         let vn = rv.dot(cn)
-        let djn = -(vn + contacts[i].bias_bounce) * contacts[i].eff_n
+        let cfm = contacts[i].cfm_n
+        let rhs = if cfm > 0.0f32 { vn + contacts[i].bias_bounce + contacts[i].jn * cfm } else { vn + contacts[i].bias_bounce }
+        let djn = -rhs * contacts[i].eff_n
         let old_jn = contacts[i].jn
         let new_jn = std.num.max<f32>(old_jn + djn, 0.0f32)
         let applied_jn = new_jn - old_jn
@@ -436,7 +435,9 @@ priv fn solve_contacts_position_tgs(contacts: Vec<ContactConstraint>, mut bodies
         }
         let rem = base_err - dpa.sub(dpb).dot(cn)
         if rem <= 1.0e-6f32 { continue }
-        let corr = std.num.min<f32>(rem * gain, 0.05f32)
+        let sep = contacts[i].sep_scale
+        let step_corr = if sep < 1.0f32 { rem * gain * sep } else { rem * gain }
+        let corr = std.num.min<f32>(step_corr, 0.05f32)
         let lambda = corr * contacts[i].eff_n
         if !(lambda > 1.0e-12f32) { continue }
         let imp = cn.mul(lambda)
@@ -464,13 +465,13 @@ priv fn finalize_contacts(
     t: f32,
     dt: f32,
 ) {
-    let next_cache = Map.new<u64, WarmEntry>()
+    cache.clear()
     for i in 0..contacts.len() {
         let jn = contacts[i].jn
         let jt1 = contacts[i].jt1
         let jt2 = contacts[i].jt2
         if jn > 0.0f32 {
-            next_cache.insert(contacts[i].key, WarmEntry { jn, jt1, jt2 })
+            cache.insert(contacts[i].key, WarmEntry { jn, jt1, jt2 })
         }
         if contacts[i].drag > 0.0f32 && jn > 0.0f32 {
             let ai = contacts[i].body_a.to_u64()
@@ -506,7 +507,6 @@ priv fn finalize_contacts(
             )
         }
     }
-    cache = move next_cache
 }
 
 priv fn same_opt_u32(a: Option<u32>, b: Option<u32>) -> bool {
@@ -532,8 +532,8 @@ priv fn record_compacted_contact(mut events: Vec<ContactEvent>, move ev: Contact
                     let prev_j = events[idx].normal_impulse
                     let sum_j = prev_j + ev.normal_impulse
                     let w = if sum_j > 1.0e-6f32 { ev.normal_impulse / sum_j } else { 0.5f32 }
-                    events[idx].point = vector_lerp(events[idx].point, ev.point, w)
-                    events[idx].normal = vector_unit_or(vector_lerp(events[idx].normal, ev.normal, w), ev.normal)
+                    events[idx].point = V3.lerp(events[idx].point, ev.point, w)
+                    events[idx].normal = vector_unit_or(V3.lerp(events[idx].normal, ev.normal, w), ev.normal)
                     events[idx].normal_impulse = sum_j
                     events[idx].tangent_impulse += ev.tangent_impulse
                     if ev.slip_speed > events[idx].slip_speed {

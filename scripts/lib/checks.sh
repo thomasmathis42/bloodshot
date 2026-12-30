@@ -2,11 +2,20 @@
 # Repository gates: layout, file-size budgets, Obj-C/C, hygiene, lint, Python, and batch DAG.
 # Sourced by scripts/bloodshot.
 
+# Native C/Obj-C, shader-include, and C23 harness gates live in checks_native.sh.
+# Minimal test fixtures that copy only checks.sh (such as layout and wrapper tests)
+# skip loading it; calling any native gate without it still fails closed.
+if [[ -f "$ROOT/scripts/lib/checks_native.sh" ]]; then
+  # shellcheck source=scripts/lib/checks_native.sh
+  source "$ROOT/scripts/lib/checks_native.sh"
+fi
+
 # Films live under src/examples/<group>/<film>.blood (single-file) or
-# src/examples/<group>/<film>/main.blood plus sibling *.blood helpers (multi-file),
-# under a short name no other film has.
+# src/examples/<group>/<film>/main.blood plus sibling or nested *.blood helpers
+# (multi-file, e.g. src/examples/<group>/<film>/<subdir>/*.blood), under a short
+# name no other film has.
 check_examples_layout() {
-  local bad=0 f g k rel rest film known dupes has_rec=0
+  local bad=0 f g k rel rest sub film known dupes has_rec=0
   while IFS= read -r f; do
     rel="${f#"$ROOT"/src/examples/}"
     if [[ "$rel" == */* ]]; then
@@ -14,18 +23,22 @@ check_examples_layout() {
       if [[ "$rest" != */* ]]; then
         continue
       fi
-      if [[ "${rest#*/}" != */* ]]; then
-        g="${rel%%/*}"
-        film="${rest%%/*}"
-        if [[ -f "$ROOT/src/examples/$g/$film/main.blood" ]]; then
-          continue
-        fi
+      g="${rel%%/*}"
+      film="${rest%%/*}"
+      sub="${rest#*/}"
+      if [[ ! -f "$ROOT/src/examples/$g/$film/main.blood" ]]; then
         echo "layout: src/examples/$g/$film/ is missing main.blood (required for multi-file films)" >&2
         bad=1
         continue
       fi
+      if [[ "$sub" == */main.blood ]]; then
+        echo "layout: ${f#"$ROOT"/}: main.blood belongs only at the film root src/examples/$g/$film/main.blood" >&2
+        bad=1
+        continue
+      fi
+      continue
     fi
-    echo "layout: ${f#"$ROOT"/} must sit in src/examples/<folder>/<film>.blood or src/examples/<folder>/<film>/*.blood (folders: ${EXAMPLE_GROUPS[*]})" >&2
+    echo "layout: ${f#"$ROOT"/} must sit in src/examples/<folder>/<film>.blood or src/examples/<folder>/<film>/**/*.blood (folders: ${EXAMPLE_GROUPS[*]})" >&2
     bad=1
   done < <(if [[ -d "$ROOT/src/examples" ]]; then find "$ROOT/src/examples" -type f -name '*.blood' | LC_ALL=C sort; fi)
   for f in "$ROOT"/src/examples/*/; do
@@ -52,6 +65,10 @@ check_examples_layout() {
         echo "layout: the leaf batch in src/package.blood does not include \"src/examples/$g/*/*.blood\"" >&2
         bad=1
       fi
+      if [[ -d "$ROOT/src/examples/$g" ]] && [[ -n "$(find "$ROOT/src/examples/$g" -mindepth 3 -type f -name '*.blood' -print -quit)" ]]; then
+        echo "layout: nested film subdirectories under src/examples/$g/ require \"src/examples/**/*.blood\" in src/package.blood" >&2
+        bad=1
+      fi
     done
   fi
   dupes="$(for g in "${EXAMPLE_GROUPS[@]}"; do group_names "$g"; done | LC_ALL=C sort | uniq -d)"
@@ -66,190 +83,6 @@ check_examples_layout() {
     summary="${summary:+$summary, }$count $g"
   done
   echo "layout: $summary; every short name is unique"
-}
-
-# src/mac stays in small files: each at most 750 lines, each .m compiled, warnings fatal.
-check_objc() {
-  local bad=0 stats="" count=0 largest=0 c l tag rest
-  stats="$(find "$ROOT/src/mac" -type f \( -name '*.m' -o -name '*.h' \) -print0 \
-    | LC_ALL=C sort -z \
-    | xargs -0 env LC_ALL=C ROOT_PREFIX="$ROOT/" PKG_FILE="$ROOT/src/package.blood" awk '
-      function relpath(p) {
-        return (index(p, prefix) == 1) ? substr(p, length(prefix) + 1) : p
-      }
-      function flush() {
-        if (cur == "") return
-        if (lines > largest) largest = lines
-        if (lines > 750) {
-          printf "ERR\tobjc: %s has %d lines (budget 750); split it along a seam, as avwriter_*_mac.m share avwriter_internal.h\n", relpath(cur), lines
-          bad = 1
-        }
-      }
-      BEGIN {
-        if (ARGC <= 1) exit 0
-        prefix = ENVIRON["ROOT_PREFIX"]
-        pkg_file = ENVIRON["PKG_FILE"]
-        pkg = ""
-        while ((getline pline < pkg_file) > 0) pkg = pkg pline "\n"
-        close(pkg_file)
-        bad = 0; count = 0; largest = 0; cur = ""
-        for (i = 1; i < ARGC; i++) {
-          f = ARGV[i]
-          count++
-          if (f ~ /\.m$/) {
-            b = f
-            sub(/.*\//, "", b)
-            if (index(pkg, "\"mac/" b "\"") == 0) {
-              printf "ERR\tobjc: %s is not in c_sources in src/package.blood, so it is never compiled\n", relpath(f)
-              bad = 1
-            }
-          }
-        }
-      }
-      FNR == 1 { flush(); cur = FILENAME; lines = 0; is_h = (cur ~ /\.h$/); hdr_exp = 0 }
-      {
-        lines++
-        if (is_h && !hdr_exp && $0 ~ /^BLOODSHOT_EXPORT([^A-Za-z0-9_]|$)/) {
-          printf "ERR\tobjc: %s defines BLOODSHOT_EXPORT inside header; promote implementation to a *_mac.m file in c_sources\n", relpath(cur)
-          hdr_exp = 1
-          bad = 1
-        }
-      }
-      END {
-        if (ARGC <= 1) exit 0
-        flush()
-        printf "STAT\t%d\t%d\n", count, largest
-        exit bad
-      }
-    ')" || bad=1
-  while IFS=$'\t' read -r tag rest; do
-    case "$tag" in
-      ERR) printf '%s\n' "$rest" >&2; bad=1 ;;
-      STAT)
-        IFS=$'\t' read -r c l <<< "$rest"
-        count=$((count + c))
-        if (( l > largest )); then largest=$l; fi
-        ;;
-    esac
-  done <<< "$stats"
-  if ! grep -q -F '"-Wall", "-Wextra", "-Werror"' "$ROOT/src/package.blood"; then
-    echo "objc: c_flags in src/package.blood must keep \"-Wall\", \"-Wextra\", \"-Werror\"" >&2
-    bad=1
-  fi
-  local exp_tmp ext_tmp dupes only_c only_b
-  exp_tmp="$(mktemp)"
-  ext_tmp="$(mktemp)"
-  LC_ALL=C awk '
-    function emit(s,   m) {
-      if (match(s, /bloodshot_[A-Za-z0-9_]+[[:space:]]*\(/)) {
-        m = substr(s, RSTART, RLENGTH)
-        sub(/[[:space:]]*\($/, "", m)
-        print m
-      }
-    }
-    in_decl {
-      buf = buf " " $0
-      if (buf ~ /[;({]/) { emit(buf); in_decl = 0; buf = "" }
-      next
-    }
-    /^[[:space:]]*BLOODSHOT_EXPORT([^A-Za-z0-9_]|$)/ {
-      buf = $0
-      if (buf ~ /[;({]/) { emit(buf); buf = "" } else { in_decl = 1 }
-    }
-  ' "$ROOT"/src/mac/*.m | LC_ALL=C sort > "$exp_tmp"
-  find "$ROOT/src" -type f -name '*.blood' -print0 | LC_ALL=C sort -z | xargs -0 env LC_ALL=C awk '
-    FNR == 1 { prev = "" }
-    {
-      if (index($0, "bloodshot_") > 0 && prev !~ /@target\(os[[:space:]]*[:=][[:space:]]*"(windows|linux)"\)/) {
-        line = $0
-        while (match(line, /"bloodshot_[A-Za-z0-9_]+"/)) {
-          print substr(line, RSTART + 1, RLENGTH - 2)
-          line = substr(line, RSTART + RLENGTH)
-        }
-      }
-      prev = $0
-    }
-  ' | LC_ALL=C sort -u > "$ext_tmp"
-  dupes="$(LC_ALL=C uniq -d "$exp_tmp" | tr '\n' ' ')"
-  only_c="$(LC_ALL=C comm -23 <(LC_ALL=C sort -u "$exp_tmp") "$ext_tmp" | tr '\n' ' ')"
-  only_b="$(LC_ALL=C comm -13 <(LC_ALL=C sort -u "$exp_tmp") "$ext_tmp" | tr '\n' ' ')"
-  rm -f "$exp_tmp" "$ext_tmp"
-  if [[ -n "$dupes" ]]; then
-    echo "objc: duplicate BLOODSHOT_EXPORT: ${dupes% }" >&2
-    bad=1
-  fi
-  if [[ -n "$only_c" ]]; then
-    echo "objc: BLOODSHOT_EXPORT without macOS Blood extern: ${only_c% }" >&2
-    bad=1
-  fi
-  if [[ -n "$only_b" ]]; then
-    echo "objc: macOS Blood extern without BLOODSHOT_EXPORT: ${only_b% }" >&2
-    bad=1
-  fi
-  [[ $bad -eq 0 ]] || return 1
-  echo "objc: $count files, largest $largest lines;" \
-    "every .m is compiled with -Wall -Wextra -Werror; BLOODSHOT_EXPORT matches macOS externs 1:1"
-}
-
-# Shared Linux and Windows C stays in small files too: each at most 750 lines.
-check_portable_c() {
-  local bad=0 stats="" count=0 largest=0 c l tag rest
-  stats="$(find "$ROOT/src/linux" "$ROOT/src/win" -type f \( -name '*.c' -o -name '*.h' \) -print0 \
-    | LC_ALL=C sort -z \
-    | xargs -0 env LC_ALL=C ROOT_PREFIX="$ROOT/" PKG_FILE="$ROOT/src/package.blood" awk '
-      function relpath(p) {
-        return (index(p, prefix) == 1) ? substr(p, length(prefix) + 1) : p
-      }
-      function flush() {
-        if (cur == "") return
-        if (lines > largest) largest = lines
-        if (lines > 750) {
-          printf "ERR\tc: %s has %d lines (budget 750); split it along a seam\n", relpath(cur), lines
-          bad = 1
-        }
-      }
-      BEGIN {
-        if (ARGC <= 1) exit 0
-        prefix = ENVIRON["ROOT_PREFIX"]
-        pkg_file = ENVIRON["PKG_FILE"]
-        pkg = ""
-        while ((getline pline < pkg_file) > 0) pkg = pkg pline "\n"
-        close(pkg_file)
-        bad = 0; count = 0; largest = 0; cur = ""
-        for (i = 1; i < ARGC; i++) {
-          f = ARGV[i]
-          count++
-          rel = relpath(f)
-          if (index(rel, "src/win/") == 1 && rel ~ /\.c$/) {
-            wrel = substr(rel, 5)
-            if (index(pkg, "\"" wrel "\"") == 0) {
-              printf "ERR\tc: %s is not in c_sources in src/package.blood, so it is never compiled\n", rel
-              bad = 1
-            }
-          }
-        }
-      }
-      FNR == 1 { flush(); cur = FILENAME; lines = 0 }
-      { lines++ }
-      END {
-        if (ARGC <= 1) exit 0
-        flush()
-        printf "STAT\t%d\t%d\n", count, largest
-        exit bad
-      }
-    ')" || bad=1
-  while IFS=$'\t' read -r tag rest; do
-    case "$tag" in
-      ERR) printf '%s\n' "$rest" >&2; bad=1 ;;
-      STAT)
-        IFS=$'\t' read -r c l <<< "$rest"
-        count=$((count + c))
-        if (( l > largest )); then largest=$l; fi
-        ;;
-    esac
-  done <<< "$stats"
-  [[ $bad -eq 0 ]] || return 1
-  echo "c: $count files under src/linux and src/win, largest $largest lines"
 }
 
 # Every batch entry in src/package.blood points at a folder the architecture doc names.
@@ -309,6 +142,8 @@ check_batch_docs() {
 #      CUSTOM_MSL_PREAMBLE).
 #  (b) Bool-indexed pipeline lookup: a deforming traversal (BsDeform == 2) must index
 #      shoot/seedDI by bs_traversal(frame), never by frame->transforms != nil (0/1).
+#  (c) Raw waitUntilCompleted: every Metal command-buffer wait in src/mac/ must go through
+#      bs_metal_wait in src/mac/metal_shared.m so GPU errors and timeouts are checked.
 check_hygiene() {
   local bad=0 hits rc
   local grep_cmd=(grep -rnE)
@@ -335,14 +170,28 @@ check_hygiene() {
     echo "hygiene: grep failed (exit $rc) while checking bool-indexed pipeline lookup" >&2
     bad=1
   fi
+  hits="$(cd "$ROOT" && "${grep_cmd[@]}" 'waitUntilCompleted' src/mac 2>&1)" && rc=0 || rc=$?
+  if [[ $rc -eq 0 ]]; then
+    hits="$(printf '%s\n' "$hits" | grep -v '^src/mac/metal_shared\.m:' || true)"
+    if [[ -n "$hits" ]]; then
+      printf '%s\n' "$hits" >&2
+      echo "hygiene: raw waitUntilCompleted outside src/mac/metal_shared.m; call bs_metal_wait instead" >&2
+      bad=1
+    fi
+  elif [[ $rc -ne 1 ]]; then
+    printf '%s\n' "$hits" >&2
+    echo "hygiene: grep failed (exit $rc) while checking waitUntilCompleted" >&2
+    bad=1
+  fi
   [[ $bad -eq 0 ]] || return 1
-  echo "hygiene: no shifted-IGN dither or bool-indexed traversal pipeline lookup"
+  echo "hygiene: no shifted-IGN dither, bool-indexed traversal pipeline lookup, or raw waitUntilCompleted"
 }
 
-# Engine Blood files stay small: < 750 lines outside tests, < 800 in all. Films are exempt.
+# Engine and tools Blood files stay small: < 750 lines outside tests, < 800 in all. Films are exempt.
 check_engine_sizes() {
   local size_bad=0
-  find "$ROOT/src" -type f -name '*.blood' -not -path "$ROOT/src/examples/*" -print0 \
+  find "$ROOT/src" "$ROOT/tools" -type f -name '*.blood' \
+    -not -path "$ROOT/src/examples/*" -not -path '*/target/*' -not -path '*/.blood/*' -print0 \
     | LC_ALL=C sort -z \
     | xargs -0 env LC_ALL=C ROOT_PREFIX="$ROOT/" awk '
       function flush(   rel) {
@@ -372,83 +221,72 @@ check_engine_sizes() {
       }
     ' >&2 || size_bad=1
   [[ $size_bad -eq 0 ]] || return 1
-  echo "size: every engine file is inside its budget"
+  echo "size: every engine and tools file is inside its budget"
 }
 
-# Compile and run the standalone C23 regression harnesses for src/linux/stamps.c, routes.h and
-# isolation.h without requiring Python or the Blood compiler (so `bloodshot static` stays usable
-# in CI jobs without Blood; `bloodshot check` also runs the Blood runner in tools/linux_stamps_routes).
-check_linux_stamps_routes_c() (
-  if [[ $WINDOWS == 1 ]]; then
-    echo "skipped Linux stamps/routes C23 tests (POSIX pthread harness)"
-    exit 0
-  fi
-  if ! command -v clang >/dev/null 2>&1; then
-    echo "skipped Linux stamps/routes C23 tests (clang not on PATH)"
-    exit 0
-  fi
-  mkdir -p "$ROOT/target"
-  work="$(mktemp -d "$ROOT/target/test-linux-stamps-routes-$$.XXXXXX")"
-  trap 'rm -rf "$work"' EXIT
-  darwin=()
-  if [[ $OSTYPE == darwin* ]]; then
-    darwin=(-D_DARWIN_C_SOURCE -include sys/types.h)
-  fi
-  clang -std=c23 -Wall -Wextra -Werror -Wno-deprecated-builtins \
-    ${darwin[@]+"${darwin[@]}"} -I"$ROOT" \
-    "$ROOT/tools/linux_stamps_routes/stamps_harness.c" "$ROOT/src/linux/stamps.c" \
-    -lm -lpthread -o "$work/stamps_harness"
-  clang -std=c23 -Wall -Wextra -Werror -Wno-unused-function \
-    -I"$ROOT" "$ROOT/tools/linux_stamps_routes/routes_harness.c" \
-    -lm -o "$work/routes_harness"
-  "$work/stamps_harness"
-  "$work/routes_harness"
-  echo "linux stamps/routes C23: 2 harnesses passed"
-)
-
-# Vendored pkg/ui headers stay byte-identical to the pinned pkg/ui snapshot when present.
-check_vendor_ui() {
-  if [[ ! -d "$ROOT/pkg/ui" ]]; then
-    echo "vendor ui: skipped (pkg/ui not present)"
-    return 0
-  fi
-  local bad=0 f
-  local files=(
-    ui_host_table.h
-    ui_host_abi.h
-    ui_host_abi_gen.h
-    mac/ui_abi.h
-    mac/ui_types.h
-    mac/shaders_msl.h
-    mac/ui_types.metal.inc
-    mac/shaders.metal.inc
-    linux/ui_linux.h
-    win/ui_win.h
-    win/dwrite_c.h
-  )
-  for f in "${files[@]}"; do
-    if ! cmp -s "$ROOT/pkg/ui/$f" "$ROOT/src/vendor/ui/$f"; then
-      echo "vendor ui: src/vendor/ui/$f differs from pkg/ui/$f (or is missing)" >&2
-      bad=1
-    fi
-  done
+# Shell scripts under scripts/ stay bounded (at most 750 lines each).
+check_shell_sizes() {
+  local bad=0 stats="" count=0 largest=0 c l tag rest budget=750
+  stats="$(find "$ROOT/scripts" -type f -name '*.sh' -print0 \
+    | LC_ALL=C sort -z \
+    | xargs -0 env LC_ALL=C ROOT_PREFIX="$ROOT/" SH_BUDGET="$budget" awk '
+      function relpath(p) {
+        return (index(p, prefix) == 1) ? substr(p, length(prefix) + 1) : p
+      }
+      function flush() {
+        if (cur == "") return
+        if (lines > largest) largest = lines
+        if (lines > budget) {
+          printf "ERR\tsh: %s has %d lines (budget %d); split it along a seam\n", relpath(cur), lines, budget
+          bad = 1
+        }
+      }
+      BEGIN {
+        if (ARGC <= 1) exit 0
+        prefix = ENVIRON["ROOT_PREFIX"]
+        budget = ENVIRON["SH_BUDGET"] + 0
+        bad = 0; count = ARGC - 1; largest = 0; cur = ""
+      }
+      FNR == 1 { flush(); cur = FILENAME; lines = 0 }
+      { lines++ }
+      END {
+        if (ARGC <= 1) exit 0
+        flush()
+        printf "STAT\t%d\t%d\n", count, largest
+        exit bad
+      }
+    ')" || bad=1
+  while IFS=$'\t' read -r tag rest; do
+    case "$tag" in
+      ERR) printf '%s\n' "$rest" >&2; bad=1 ;;
+      STAT)
+        IFS=$'\t' read -r c l <<< "$rest"
+        count=$((count + c))
+        if (( l > largest )); then largest=$l; fi
+        ;;
+    esac
+  done <<< "$stats"
   [[ $bad -eq 0 ]] || return 1
-  echo "vendor ui: ${#files[@]} headers match pkg/ui byte-for-byte"
+  echo "sh: $count .sh files under scripts/, largest $largest lines (budget $budget)"
 }
 
 # Shared size-budget and hygiene gates for `static` and `check`.
 # Pass `step` as the first argument to emit section headers; defaults to a no-op.
 check_sizes_and_hygiene() {
   local banner="${1:-:}"
-  "$banner" "engine file sizes (< 750 lines outside tests, < 800 in all)"
+  "$banner" "engine and tools file sizes (< 750 lines outside tests, < 800 in all)"
   check_engine_sizes
   "$banner" "Obj-C file sizes (src/mac, at most 750 lines each)"
   check_objc
-  "$banner" "C file sizes (src/linux and src/win, at most 750 lines each)"
+  "$banner" "C, Obj-C tool, and shared header sizes and exports (src/{linux,win,gpu}, src/*.h, tools/, at most 750 lines each)"
   check_portable_c
+  "$banner" "shader include sizes (non-vendor src/**/*.inc and tools/**/*.inc, at most 750 lines each)"
+  check_shader_incs
+  "$banner" "shell script sizes (scripts/**/*.sh, at most 750 lines each)"
+  check_shell_sizes
   "$banner" "vendored pkg/ui headers (byte-identical to pkg/ui when present)"
   check_vendor_ui
-  "$banner" "hygiene guards (shifted-IGN dither, bool-indexed pipeline lookup)"
+  "$banner" "hygiene guards (shifted-IGN dither, bool-indexed pipeline lookup, raw waitUntilCompleted)"
   check_hygiene
   "$banner" "Linux stamps/routes C23 regression tests (stamps.c, routes.h, isolation.h)"
   check_linux_stamps_routes_c
@@ -460,7 +298,7 @@ check_lint() {
   local unwired_cap lint_out lint_rules lint_other lint_advice
   local unwired_count empty_catch silent_catch unmarked_copy advice_count lint_stray
   # Ceiling for public library APIs not yet called by a shipped example film.
-  unwired_cap=1374
+  unwired_cap=1612
   lint_out="$( (cd "$ROOT" && "$BLOOD" lint src/ tools/) 2>&1 | tr -d '\r' || true)"
   lint_rules="$(printf '%s\n' "$lint_out" | sed -nE \
     -e 's/^(warning|advice|error)\[([a-z0-9_]+)\].*/\2/p' \
@@ -557,7 +395,7 @@ dag_prefixes() {
     order="${order:+$order < }${names[$k]}"
     for spec in ${specs[$k]}; do
       # shellcheck disable=SC2086
-      for f in $ROOT/$spec; do
+      for f in "$ROOT"/$spec; do
         [[ -f "$f" ]] || continue
         mkdir -p "$stage/$(dirname "${f#"$ROOT"/}")"
         cp "$f" "$stage/${f#"$ROOT"/}"

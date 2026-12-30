@@ -12,7 +12,7 @@ impl Painter for TrackKeyRig {
         let ink = ui.Color.srgb(240u8, 240u8, 245u8, 1.0)
         let style = TypeStyle.new(20.0, ui.FACE_REGULAR, ink).tracking(0.05)
         let key = if rig.long_key { "very_long_tracked_headline_key_name" } else { "hdr" }
-        draw_text_styled(mut v, mut stage, key, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz", 16.0, 24.0, style, 0.0, 0)
+        draw_text_styled(mut v, mut stage, key, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz", StyledTextSpec { x: 16.0, y: 24.0, style })
         let _ = sample
         v.end(move root)
     }
@@ -81,12 +81,12 @@ impl Painter for TrackRig {
         let bright = ui.Color.srgb(245u8, 245u8, 247u8, 1.0)
         let style = TypeStyle.new(TRACK_PT, ui.FACE_BOLD, bright).tracking(rig.tracking_em)
         if rig.mode == 1u8 {
-            draw_text(mut v, mut stage, "h", TRACK_WORD, TRACK_X, 100.0, TRACK_PT, ui.FACE_BOLD, bright, 0.0, 0)
+            draw_text(mut v, mut stage, "h", TRACK_WORD, TextSpec { x: TRACK_X, y: 100.0, size_pt: TRACK_PT, face: ui.FACE_BOLD, ink: bright })
         } else if rig.mode == 2u8 {
             let edges: [f32; 3] = [0.0, 50.0, 100.0]
-            draw_text_tracked_at(mut v, mut stage, "h", "ABC", TRACK_X, 100.0, style, edges, 0)
+            draw_text_tracked_at(mut v, mut stage, "h", "ABC", edges, StyledTextSpec { x: TRACK_X, y: 100.0, style })
         } else {
-            draw_text_styled(mut v, mut stage, "h", TRACK_WORD, TRACK_X, 100.0, style, 0.0, 0)
+            draw_text_styled(mut v, mut stage, "h", TRACK_WORD, StyledTextSpec { x: TRACK_X, y: 100.0, style })
         }
         let _ = sample
         v.end(move root)
@@ -166,7 +166,7 @@ test "bloodshot.type: -0.04 em tightens every glyph's x by k gaps; +0.08 em open
         assert track_near(tx, natural - 1.6 * k.to_f32())
         assert track_near(ax, natural + 3.2 * k.to_f32())
         assert track_near(tx, TRACK_X + tracked_glyph_x(TRACK_WORD, k, TRACK_PT, ui.FACE_BOLD, -0.04))
-        assert tight.runs[run].byte_len == 1u32 && tight.runs[run].loose == 1.0
+        assert tight.runs[run].byte_len == 1u32 && tight.runs[run].loose == 0.0
         run += 1
     }
     // The last glyph's left edge moved by 10 gaps: the line is 16 pt shorter, as measured.
@@ -180,6 +180,73 @@ test "bloodshot.type: -0.04 em tightens every glyph's x by k gaps; +0.08 em open
     assert exact.runs.len() == 3
     assert track_near(std.simd.f32x4.to_array(exact.runs[1].rect)[0], TRACK_X + 50.0 + 4.0)
     assert track_near(std.simd.f32x4.to_array(exact.runs[2].rect)[0], TRACK_X + 100.0 + 8.0)
+    assert exact.runs[0].loose == 0.0 && exact.runs[1].loose == 0.0 && exact.runs[2].loose == 0.0
+}
+
+priv struct TrackLooseRig {
+    priv text: str
+    priv loose: f32
+    priv use_offsets: bool
+}
+
+impl Painter for TrackLooseRig {
+    fn draw(rig: TrackLooseRig, sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
+        let root = v.open_stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
+        let style = TypeStyle.new(10.0, ui.FACE_REGULAR, ui.Color.srgb(240u8, 240u8, 245u8, 1.0)).tracking(0.08)
+        if rig.use_offsets {
+            let empty: [f32; 0] = []
+            draw_text_tracked_at(mut v, mut stage, "s", rig.text, empty, StyledTextSpec { x: 8.0, y: 20.0, style })
+        } else {
+            draw_text_styled(mut v, mut stage, "s", rig.text, StyledTextSpec { x: 8.0, y: 20.0, style, loose: rig.loose })
+        }
+        let _ = sample
+        v.end(move root)
+    }
+}
+
+priv fn tracked_loose_scene(text: str, loose: f32, use_offsets: bool, auto_glide: bool) -> Scene<TrackLooseRig> {
+    Scene<TrackLooseRig> {
+        title: "TrackLooseTest"
+        spec: CanvasSpec.hd1080p60()
+        duration_ns: ms(200)
+        rig: TrackLooseRig { text: text.clone(), loose, use_offsets }
+        tl: CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: ms(200) }
+        audio: []
+        auto_glide
+    }
+}
+
+test "bloodshot.type: draw_text_styled honors loose and static >96 tracked glyphs do not overflow glides" {
+    // 120 non-space glyphs (plus 2 spaces) exceeds STAGE_MAX_GLIDES (96).
+    let long_line = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCD ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCD ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCD"
+    let sc_static = tracked_loose_scene(long_line, 0.0, false, false)
+    let h_static = EvalHarness.new(sc_static)
+    h_static.frame(sc_static, 0)
+    assert h_static.fb.runs.len() == 120 && h_static.fb.runs.len() > STAGE_MAX_GLIDES
+    assert h_static.stage.glides.len() == 0 && h_static.stage.dropped == 0
+    for i in 0..h_static.fb.runs.len() { assert h_static.fb.runs[i].loose == 0.0 }
+
+    // Static tracked text under auto_glide also consumes zero glide slots and drops nothing.
+    let sc_auto = tracked_loose_scene(long_line, 0.0, false, true)
+    let h_auto = EvalHarness.new(sc_auto)
+    h_auto.frame(sc_auto, 0)
+    h_auto.frame(sc_auto, 16_666_667u64)
+    assert h_auto.fb.runs.len() == 120 && h_auto.stage.glides.len() == 0 && h_auto.stage.dropped == 0
+
+    // draw_text_tracked_at also avoids burning glide slots on static >96-glyph lines.
+    let sc_offs = tracked_loose_scene(long_line, 0.0, true, false)
+    let h_offs = EvalHarness.new(sc_offs)
+    h_offs.frame(sc_offs, 0)
+    assert h_offs.fb.runs.len() == 120 && h_offs.stage.glides.len() == 0 && h_offs.stage.dropped == 0
+
+    // Non-zero loose is forwarded to every non-space glyph run, matching FaceTable.type_line.
+    for want in [0.5f32, 1.0f32] {
+        let sc_mv = tracked_loose_scene("AB CD", want, false, false)
+        let h_mv = EvalHarness.new(sc_mv)
+        h_mv.frame(sc_mv, 0)
+        assert h_mv.fb.runs.len() == 4 && h_mv.stage.glides.len() == 4 && h_mv.stage.dropped == 0
+        for i in 0..4 { assert track_near(h_mv.fb.runs[i].loose, want) }
+    }
 }
 
 priv const FT_LINES: [str; 7] = [
@@ -276,10 +343,10 @@ impl Painter for FaceRig {
     fn draw(rig: FaceRig, sample: Sample, mut stage: Stage, mut v: ui.View<PreviewMsg>) {
         let root = v.open_stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
         let ink = ui.Color.srgb(245u8, 245u8, 247u8, 1.0)
-        rig.table.draw_text(mut v, mut stage, "head", "FASTER", 100.0, 100.0, 96.0, ink, 0.0, 0)
-        rig.table.type_line(
-            mut v, mut stage, "eye", rig.line, 100.0, 300.0, TypeStyle.new(40.0, rig.table.face, ink).tracking(0.08), 0.0, 0,
-        )
+        rig.table.draw_text(mut v, mut stage, "head", "FASTER", TextSpec { x: 100.0, y: 100.0, size_pt: 96.0, ink })
+        rig.table.type_line(mut v, mut stage, "eye", rig.line, StyledTextSpec {
+            x: 100.0, y: 300.0, style: TypeStyle.new(40.0, rig.table.face, ink).tracking(0.08),
+        })
         let _ = sample
         v.end(move root)
     }
@@ -328,9 +395,9 @@ impl Painter for ClusterRig {
         let root = v.open_stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill })
         let style = TypeStyle.new(24.0, ui.FACE_REGULAR, ui.Color.srgb(245u8, 245u8, 247u8, 1.0)).tracking(rig.tracking_em)
         if rig.offsets.len() > 0 {
-            draw_text_tracked_at(mut v, mut stage, "c", rig.text, TRACK_X, 100.0, style, rig.offsets.view_of(), 0)
+            draw_text_tracked_at(mut v, mut stage, "c", rig.text, rig.offsets.view_of(), StyledTextSpec { x: TRACK_X, y: 100.0, style })
         } else {
-            draw_text_styled(mut v, mut stage, "c", rig.text, TRACK_X, 100.0, style, 0.0, 0)
+            draw_text_styled(mut v, mut stage, "c", rig.text, StyledTextSpec { x: TRACK_X, y: 100.0, style })
         }
         let _ = sample
         v.end(move root)
@@ -440,6 +507,100 @@ test "bloodshot.type: FaceTable.offsets_into is bit-exact on 256-char kerned tex
         for i in 0..6 {
             let want = 100.0 + t.edge(sample_s, ks[i], 40.0) + ks[i].to_f32() * (0.08 * 40.0)
             assert std.simd.f32x4.to_array(h.fb.runs[i + 1].rect)[0] == want
+        }
+    }
+}
+
+test "bloodshot.type: tracked accented Latin words match base-letter widths and run positions" {
+    let words: [(str, str); 6] = [
+        ("FÍSICA", "FISICA"),
+        ("MÚSICA", "MUSICA"),
+        ("CAFÉ", "CAFE"),
+        ("física", "fisica"),
+        ("ÁÉÍÓÚ", "AEIOU"),
+        ("áéíóúñçü", "aeiouncu"),
+    ]
+    for w in words {
+        for tr in [0.0f32, 0.08f32, -0.04f32] {
+            assert text_w_tracked(w.0, 24.0, ui.FACE_REGULAR, tr) == text_w_tracked(w.1, 24.0, ui.FACE_REGULAR, tr)
+            assert measure_text_tracked(w.0, 24.0, ui.FACE_BOLD, tr) == measure_text_tracked(w.1, 24.0, ui.FACE_BOLD, tr)
+        }
+        assert text_w_tracked(w.0, 24.0, ui.FACE_REGULAR, 0.0) == text_w(w.0, 24.0, ui.FACE_REGULAR)
+        let fb_acc = eval_cluster_runs(w.0, 0.08, [])
+        let fb_raw = eval_cluster_runs(w.1, 0.08, [])
+        assert fb_acc.runs.len() == fb_raw.runs.len()
+        for k in 0..fb_acc.runs.len() {
+            let ax = std.simd.f32x4.to_array(fb_acc.runs[k].rect)[0]
+            let rx = std.simd.f32x4.to_array(fb_raw.runs[k].rect)[0]
+            assert ax == rx
+            assert track_near(ax, TRACK_X + tracked_glyph_x(w.0, k, 24.0, ui.FACE_REGULAR, 0.08))
+        }
+        let fb_zero_acc = eval_cluster_runs(w.0, 0.0, [])
+        let fb_zero_raw = eval_cluster_runs(w.1, 0.0, [])
+        assert fb_zero_acc.runs.len() == 1 && fb_zero_raw.runs.len() == 1
+        assert std.simd.f32x4.to_array(fb_zero_acc.runs[0].rect)[2] == std.simd.f32x4.to_array(fb_zero_raw.runs[0].rect)[2]
+    }
+
+    // NFD decomposed `I\u{0301}` stays one grapheme and matches precomposed `Í` and plain `I`.
+    let nfd = "FI\u{0301}SICA"
+    assert text_w_tracked(nfd, 24.0, ui.FACE_REGULAR, 0.08) == text_w_tracked("FÍSICA", 24.0, ui.FACE_REGULAR, 0.08)
+    let fb_nfd = eval_cluster_runs(nfd, 0.08, [])
+    let fb_nfc = eval_cluster_runs("FÍSICA", 0.08, [])
+    assert fb_nfd.runs.len() == 6 && fb_nfd.runs[1].byte_len == 3u32
+    for k in 0..6 {
+        assert std.simd.f32x4.to_array(fb_nfd.runs[k].rect)[0] == std.simd.f32x4.to_array(fb_nfc.runs[k].rect)[0]
+    }
+
+    // Registered FaceTable folds accented Latin advances/kerning and keeps NFD clusters intact,
+    // while covers() continues reporting exact 99-glyph membership.
+    provide { TextHost } {
+        let font = if std.os.target_os() == 0u8 { "target/linux-face-test.ttf" }
+            else if std.os.target_os() == 2u8 { "target/windows-face-test.ttf" }
+            else { "/System/Library/Fonts/Helvetica.ttc" }
+        assert register_font_file(font, 207u8)
+        let .Some(t) = FaceTable.measure(207u8) else { assert false; return }
+        assert !t.covers("FÍSICA")
+        assert t.advance("FÍSICA", 40.0) == t.advance("FISICA", 40.0)
+        assert t.advance(nfd, 40.0) == t.advance("FISICA", 40.0)
+        assert t.advance("VÁ", 40.0) == t.advance("VA", 40.0)
+        assert t.advance("Tó", 40.0) == t.advance("To", 40.0)
+        assert t.advance("中", 40.0) == (SF_FALLBACK_ADV / 1000.0) * 40.0
+
+        let sc_raw = Scene<FaceRig> {
+            title: "FR", spec: CanvasSpec.hd1080p60(), duration_ns: ms(100),
+            rig: FaceRig { table: t.clone(), line: "FISICA" },
+            tl: CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: ms(100) }, audio: [],
+        }
+        let sc_nfc = Scene<FaceRig> {
+            title: "FC", spec: CanvasSpec.hd1080p60(), duration_ns: ms(100),
+            rig: FaceRig { table: t.clone(), line: "FÍSICA" },
+            tl: CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: ms(100) }, audio: [],
+        }
+        let sc_nfd = Scene<FaceRig> {
+            title: "FD", spec: CanvasSpec.hd1080p60(), duration_ns: ms(100),
+            rig: FaceRig { table: t.clone(), line: nfd.clone() },
+            tl: CompiledTimeline { tracks: [], segs: [], beats: [], duration_ns: ms(100) }, audio: [],
+        }
+        let hr = EvalHarness.new(sc_raw)
+        let hc = EvalHarness.new(sc_nfc)
+        let hd = EvalHarness.new(sc_nfd)
+        hr.frame(sc_raw, 0)
+        hc.frame(sc_nfc, 0)
+        hd.frame(sc_nfd, 0)
+        assert hr.fb.runs.len() == 7 && hc.fb.runs.len() == 7 && hd.fb.runs.len() == 7
+        assert hd.fb.runs[2].byte_len == 3u32
+        for i in 1..7 {
+            let rx = std.simd.f32x4.to_array(hr.fb.runs[i].rect)[0]
+            assert std.simd.f32x4.to_array(hc.fb.runs[i].rect)[0] == rx
+            assert std.simd.f32x4.to_array(hd.fb.runs[i].rect)[0] == rx
+        }
+
+        // Registered monospace FaceTable keeps folded ligatures/punctuation at one cell.
+        assert register_font_file("assets/fonts/openmono-kinky-400.ttf", 208u8)
+        let .Some(tm) = FaceTable.measure(208u8) else { assert false; return }
+        let cell = tm.advance("W", 40.0)
+        for g in ["Í", "Æ", "Œ", "–", "I\u{0301}"] {
+            assert tm.advance(g, 40.0) == cell
         }
     }
 }

@@ -63,8 +63,11 @@ pub extern service Host {
     fn image_open(path: [u8], mut meta: [u64]) -> u64 = "bloodshot_image_open_slice"
     fn image_copy(handle: u64, mut out: [u8]) -> u64 = "bloodshot_image_copy_slice"
     fn image_close(handle: u64) = "bloodshot_image_close"
-    @target(os: "macos")
     fn image_write_png(path: [u8], pixels: [u8], width: u64, height: u64, is_bgra: u32) -> u64 = "bloodshot_image_write_png_slice"
+    fn image_png_queue_open() -> u64 = "bloodshot_image_png_queue_open"
+    fn image_png_queue_submit(handle: u64, tmp_path: [u8], out_path: [u8], pixels: [u8], width: u64, height: u64, is_bgra: u32) -> u64 = "bloodshot_image_png_queue_submit"
+    fn image_png_queue_reap(handle: u64, wait: u32) -> u64 = "bloodshot_image_png_queue_reap"
+    fn image_png_queue_close(handle: u64) = "bloodshot_image_png_queue_close"
     fn linear_probe(path: [u8], mut meta: [u64]) -> u64 = "bloodshot_linear_probe"
     fn linear_open(width: u32, height: u32, num: u32, den: u32, alpha: u32) -> u64 = "bloodshot_linear_open"
     fn linear_optical_glow(
@@ -223,15 +226,21 @@ pub extern service Host {
                         w: u32, h: u32, mut rgba: [f32]) -> u64 = "bloodshot_pathtrace_linear"
     fn pathtrace_linear_reveal(vertices: [f32], indices: [u32], spans: [u32], maps: [u32], params: [f32],
                                reveal: [f32], w: u32, h: u32, mut rgba: [f32]) -> u64 = "bloodshot_pathtrace_linear_reveal"
-    fn pathtrace_linear_spheres(vertices: [f32], indices: [u32], spans: [u32], maps: [u32], params: [f32],
-                                spheres: [f32], sphere_ext: [u32], sphere_spans: [u32], sphere_materials: [f32],
-                                w: u32, h: u32, mut rgba: [f32]) -> u64 = "bloodshot_pathtrace_linear_spheres"
-    fn pathtrace_linear_mat_ext(vertices: [f32], indices: [u32], spans: [u32], maps: [u32], params: [f32],
-                                exts: [u32], ext_of_draw: [u32],
-                                w: u32, h: u32, mut rgba: [f32]) -> u64 = "bloodshot_pathtrace_linear_mat_ext"
-    fn pathtrace_linear_mediums(vertices: [f32], indices: [u32], spans: [u32], maps: [u32], params: [f32],
-                                exts: [u32], ext_of_draw: [u32], mediums: [u32],
-                                w: u32, h: u32, mut rgba: [f32]) -> u64 = "bloodshot_pathtrace_linear_mediums"
+    fn pathtrace_linear_spheres(
+        vertices: [f32], indices: [u32], spans: [u32], maps: [u32], params: [f32],
+        spheres: [f32], sphere_ext: [u32], sphere_spans: [u32], sphere_materials: [f32],
+        w: u32, h: u32, mut rgba: [f32],
+    ) -> u64 = "bloodshot_pathtrace_linear_spheres"
+    fn pathtrace_linear_mat_ext(
+        vertices: [f32], indices: [u32], spans: [u32], maps: [u32], params: [f32],
+        exts: [u32], ext_of_draw: [u32],
+        w: u32, h: u32, mut rgba: [f32],
+    ) -> u64 = "bloodshot_pathtrace_linear_mat_ext"
+    fn pathtrace_linear_mediums(
+        vertices: [f32], indices: [u32], spans: [u32], maps: [u32], params: [f32],
+        exts: [u32], ext_of_draw: [u32], mediums: [u32],
+        w: u32, h: u32, mut rgba: [f32],
+    ) -> u64 = "bloodshot_pathtrace_linear_mediums"
     /// Main-thread secondary mouse event bridge (install, drain, remove).
     fn viewer_mouse(op: u32, mut out: [i32]) -> u32 = "bloodshot_viewer_mouse"
     /// Matched standalone spatial controls for GPU quality and timing measurements.
@@ -321,6 +330,14 @@ pub extern service Host {
     fn canvas_read_collect(ticket: u64, mut out: [u8]) -> u64 = "bloodshot_canvas_read_collect"
     @target(os: "windows")
     fn canvas_read_cancel(ticket: u64) = "bloodshot_canvas_read_cancel"
+    /// Reads the finished float-canvas frame as tightly packed straight-alpha
+    /// sRGB 16-bit RGBA (little-endian `u16` samples, `width * height * 8` bytes).
+    /// Returns 1 on success, 0 when unavailable or on error.
+    fn canvas_read_rgba16(
+        mut out: [u8],
+        width: u32,
+        height: u32,
+    ) -> u64 = "bloodshot_canvas_read_rgba16"
     fn canvas_read_preview(
         mut out: [u8],
         width: u32,
@@ -360,6 +377,8 @@ pub extern service Host {
     fn project_icc_709(mut out: [u8]) -> i64 = "bloodshot_project_icc_709"
     fn project_bgra_jpeg(bgra: [u8], width: u32, height: u32, quality: f64, mut out: [u8]) -> i64 = "bloodshot_project_bgra_jpeg"
     fn project_nlink(path: [u8]) -> i64 = "bloodshot_project_nlink"
+    @target(os: "linux")
+    fn text_bidi_runs(utf8: [u8], size_milli: u32, face: u32, scale: f32, mut spans: [u32], mut xs: [f32], mut out: [u8]) -> u64 = "bloodshot_text_bidi_runs"
     @target(os: "windows")
     fn project_disk_free(path: [u8]) -> i64 = "bloodshot_project_disk_free"
     fn project_dir_open(parent_fd: i32, path: [u8]) -> i64 = "bloodshot_project_dir_open"

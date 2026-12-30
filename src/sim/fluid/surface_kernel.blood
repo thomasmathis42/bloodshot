@@ -12,10 +12,10 @@ priv struct GridCell {
 /// Unbounded, deterministic chained spatial hash with exact cell-tag checks so
 /// bucket collisions never double-count a particle.
 priv struct ParticleHash {
-    priv inv_cell: f64
-    priv buckets: Vec<u32>
-    priv next: Vec<u32>
-    priv cells: Vec<GridCell>
+    priv inv_cell: f64 = 0.0
+    priv buckets: Vec<u32> = []
+    priv next: Vec<u32> = []
+    priv cells: Vec<GridCell> = []
 }
 
 @inline
@@ -55,15 +55,20 @@ priv fn particle_hash_cell(h: ParticleHash, p: V3) -> GridCell {
     }
 }
 
-priv fn build_particle_hash(points: [V3], cell_size: f32) -> ParticleHash {
+priv fn build_particle_hash_into(points: [V3], cell_size: f32, mut out: ParticleHash) {
     let n = points.len()
     let inv_cell = 1.0 / cell_size.to_f64()
     let cap = next_pow2(n * 2)
     let mask = cap - 1
     let sentinel = n.to_u32()
-    let buckets = Vec.filled<u32>(cap, sentinel)
-    let next = Vec.filled<u32>(n, sentinel)
-    let cells = Vec.with_capacity<GridCell>(n)
+    out.inv_cell = inv_cell
+    out.buckets.clear()
+    out.buckets.reserve(cap)
+    for _ in 0..cap { out.buckets.push(sentinel) }
+    out.next.clear()
+    out.next.reserve(n)
+    out.cells.clear()
+    out.cells.reserve(n)
     for i in 0..n {
         let p = points[i]
         let c = GridCell {
@@ -72,11 +77,16 @@ priv fn build_particle_hash(points: [V3], cell_size: f32) -> ParticleHash {
             z: cell_coord(p.z.to_f64(), inv_cell),
         }
         let slot = particle_cell_hash(c.x, c.y, c.z) & mask
-        next[i] = buckets[slot]
-        buckets[slot] = i.to_u32()
-        cells.push(c)
+        out.next.push(out.buckets[slot])
+        out.buckets[slot] = i.to_u32()
+        out.cells.push(c)
     }
-    ParticleHash { inv_cell, buckets, next, cells }
+}
+
+priv fn build_particle_hash(points: [V3], cell_size: f32) -> ParticleHash {
+    let out = ParticleHash {}
+    build_particle_hash_into(points, cell_size, mut out)
+    out
 }
 
 /// Symmetric 3x3 matrix in `f64` for branch-safe Jacobi eigendecomposition.
@@ -219,19 +229,17 @@ priv fn count_other_neighbors(points: [V3], hash: ParticleHash, idx: u64, h2: f6
                 let cur = hash.buckets[slot]
                 while cur != sentinel {
                     let j = cur.to_u64()
-                    if j != idx {
-                        let jc = hash.cells[j]
-                        if jc.x == cx && jc.y == cy && jc.z == cz {
-                            let q = points[j]
-                            let rx = q.x.to_f64() - px
-                            let ry = q.y.to_f64() - py
-                            let rz = q.z.to_f64() - pz
-                            if rx * rx + ry * ry + rz * rz < h2 {
-                                count += 1u32
-                            }
-                        }
-                    }
                     cur = hash.next[j]
+                    if j == idx { continue }
+                    let jc = hash.cells[j]
+                    if jc.x != cx || jc.y != cy || jc.z != cz { continue }
+                    let q = points[j]
+                    let rx = q.x.to_f64() - px
+                    let ry = q.y.to_f64() - py
+                    let rz = q.z.to_f64() - pz
+                    if rx * rx + ry * ry + rz * rz < h2 {
+                        count += 1u32
+                    }
                 }
             }
         }
@@ -329,28 +337,26 @@ priv fn build_aniso_kernel(
                     let cur = hash.buckets[slot]
                     while cur != sentinel {
                         let j = cur.to_u64()
-                        let jc = hash.cells[j]
-                        if jc.x == cx && jc.y == cy && jc.z == cz {
-                            let q = points[j]
-                            let rx = (q.x - p.x).to_f64()
-                            let ry = (q.y - p.y).to_f64()
-                            let rz = (q.z - p.z).to_f64()
-                            let d2 = rx * rx + ry * ry + rz * rz
-                            if d2 < h2 {
-                                let q_norm = std.f64.sqrt(d2) * inv_h
-                                let w = 1.0 - q_norm * q_norm * q_norm
-                                let ux = (rx - bx) * inv_h
-                                let uy = (ry - by) * inv_h
-                                let uz = (rz - bz) * inv_h
-                                c00 += w * ux * ux
-                                c01 += w * ux * uy
-                                c02 += w * ux * uz
-                                c11 += w * uy * uy
-                                c12 += w * uy * uz
-                                c22 += w * uz * uz
-                            }
-                        }
                         cur = hash.next[j]
+                        let jc = hash.cells[j]
+                        if jc.x != cx || jc.y != cy || jc.z != cz { continue }
+                        let q = points[j]
+                        let rx = (q.x - p.x).to_f64()
+                        let ry = (q.y - p.y).to_f64()
+                        let rz = (q.z - p.z).to_f64()
+                        let d2 = rx * rx + ry * ry + rz * rz
+                        if !(d2 < h2) { continue }
+                        let q_norm = std.f64.sqrt(d2) * inv_h
+                        let w = 1.0 - q_norm * q_norm * q_norm
+                        let ux = (rx - bx) * inv_h
+                        let uy = (ry - by) * inv_h
+                        let uz = (rz - bz) * inv_h
+                        c00 += w * ux * ux
+                        c01 += w * ux * uy
+                        c02 += w * ux * uz
+                        c11 += w * uy * uy
+                        c12 += w * uy * uz
+                        c22 += w * uz * uz
                     }
                 }
             }

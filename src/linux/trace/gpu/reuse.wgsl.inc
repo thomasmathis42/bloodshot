@@ -47,7 +47,7 @@ fn seed(@builtin(global_invocation_id) id:vec3u) {
         aux[slot+1u]=vec4f(s.axes[2],z);
     }
 }
-fn direct(s:Surface,l:Closure,n:Net,key:u32,time:f32,last:bool,p:vec2u,dist:f32)->vec3f {
+fn direct(s:Surface,l:Closure,n:Net,key:u32,time:f32,last:bool,p:vec2u,dist:f32)->Split {
     let fresh=vec3f(draw(n,key+5u),draw(n,key+6u),draw(n,key+7u));
     var selected=1.;
     var sum=0.;
@@ -58,7 +58,7 @@ fn direct(s:Surface,l:Closure,n:Net,key:u32,time:f32,last:bool,p:vec2u,dist:f32)
     var independent:Candidate;var extra=0.;
     // Finite total mass for the frozen fields, even with adaptive SPP.
     let roundId=max(0.,f32(n.sample/max(1u,cam.diFields))-1.)*.5;
-    let mass=1./(1.+roundId*roundId);
+    let mass=cam.reuse.x/(1.+roundId*roundId);
     let k=hash32(n.seed+n.sample*2039u+0x3701f5cdu);
     for(var j=0u;j<=select(0u,u32(cam.reuse.y)+1u,reuse);j++) {
         var u=fresh;
@@ -97,7 +97,7 @@ fn direct(s:Surface,l:Closure,n:Net,key:u32,time:f32,last:bool,p:vec2u,dist:f32)
             sum+=w;
             if(random01(k+2u)*sum<w) {pick=independent;selected=t;}
         }
-        if(!(sum>0. && selected>0.)) {return vec3f(0);}
+        if(!(sum>0. && selected>0.)) {return Split();}
         scale=sum/(count*selected);
     }
     let sampleKey=select(hash32(n.seed+n.sample*53u+key+5u),k+1u,reuse);

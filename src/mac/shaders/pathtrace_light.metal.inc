@@ -1,386 +1,3 @@
-// The bounding cone samples the solid angle of a unit-sphere mesh, not
-// its enclosing square. The actual triangle hit decides visibility.
-float cap_area(float radius2, float dist2) {
-    float s = saturate(radius2/dist2);
-    return 2*pi*s/(1+sqrt(1-s));
-}
-// Limb darkening of a grey photosphere, with a shorter optical scale at
-// blue wavelengths and small temperature differences across convective cells.
-float3 stellar_flux(device const Object &lamp, float3 normal, float3 dir) {
-    if (lamp.base.y == 0) return lamp.emit.rgb;
-    float mu = saturate(-dot(normal,dir));
-    float3 centre = 1-float3(.43f,.61f,.78f)*(1-mu);
-    float3 opacity = mix(float3(.46f,.087f,.014f),float3(1),
-                        smoothstep(float3(.04f,.153f,.198f),float3(.39f,.53f,.625f),float3(mu)));
-    float3 p = solar_frame(normal,lamp.base.z);
-    float cells = plasma_noise(415*p+.061f*lamp.base.z)-.5f;
-    float3 flux = centre*opacity*(1+(.39f-.27f*mu)*cells);
-    if (lamp.finish.y>0) {
-        // Hot rising cells edged by dark, narrow intergranular lanes.
-        // The short wavelengths traverse the longest optical path at the limb.
-        float t=lamp.base.z;
-        float eddy=plasma_noise(31*p+.047f*t);
-        float pores=plasma_noise(128*p+.73f*eddy-.11f*t);
-        float convection=.5f*pores+.28f*eddy+.22f*cells;
-        float lane=exp(-sq((pores-.48f-.13f*cells)*13.f));
-        float heat=clamp(mu+(.34f*(convection-.39f)-.034f*lane)*(1-mu),0.f,1.f);
-        float3 rim=mix(float3(.176f,.043f,.0032f),float3(1),
-                       smoothstep(float3(.01f,.086f,.24f),float3(.49f,.71f,.89f),float3(heat)));
-        float3 active=centre*rim*(1+(.45f-.36f*mu)*cells-.13f*lane);
-        flux=mix(flux,active,lamp.finish.y);
-    }
-    return lamp.emit.rgb*mix(float3(1),flux,lamp.base.y);
-}
-// The cosine window on a silk falls to zero at both edges. A separable
-// tent has an analytic inverse and retains support over the entire panel.
-bool soft_panel(device const Object &o) { return o.finish.w==3 || o.finish.w==7; }
-float2 sample_panel(device const Object &o, float2 u) {
-    if (!soft_panel(o)) return u-.5f;
-    float2 v = u*2-1;
-    return copysign(.5f*(1-sqrt(max(0.f,1-abs(v)))), v);
-}
-float panel_density(device const Object &o, float2 uv) {
-    if (!soft_panel(o)) return 1.f;
-    float2 q = max(0.f,2-4*abs(uv));
-    return q.x*q.y;
-}
-// One-sided studio_light (finish.w == 2) or scrim (finish.w == -3) with cone.x > 0 emits
-// only into its +z (+u x v) hemisphere. `outgoing` points from the lamp toward the receiver.
-bool studio_backface(device const Object &lamp, float3 outgoing) {
-    return (lamp.finish.w == 2 || lamp.finish.w == -3) && lamp.cone.x > 0 && dot(lamp.z.xyz, outgoing) <= 0;
-}
-float lamp_specular_scale(device const Object &lamp) {
-    float k = lamp.finish.w;
-    return (k == 1 || k == 2 || k == 3 || k == 7 || k == 8 || k == -3) ? lamp.lamp.w : 1.f;
-}
-// ScrimOptions.glossy_only (cone.y > 0 on finish.w == -3) suppresses diffuse emission.
-float lamp_diffuse_scale(device const Object &lamp) {
-    return (lamp.finish.w == -3 && lamp.cone.y > 0) ? 0.f : 1.f;
-}
-// Emitters omitted from the TLAS (mask 0) have no competing BSDF hit in MIS.
-bool lamp_is_hidden_field(device const Object &lamp) {
-    float k = lamp.finish.w;
-    return (k == 5 && lamp.lamp.w == 2) || ((k == 2 || k == 7) && lamp.lamp.w == 0);
-}
-float light_pdf(device const Object &lamp, float3 point, float3 dir, float dist2) {
-    if (studio_backface(lamp, -dir)) return 0.f;
-    float projected = abs(dot(dir,lamp.z.xyz))*lamp.nx.w;
-    float density = 1.f;
-    if (soft_panel(lamp)) {
-        float3 d = point-lamp.origin.xyz;
-        density = panel_density(lamp, float2(dot(d,lamp.nx.xyz),dot(d,lamp.ny.xyz)));
-    }
-    return density*lamp.ny.w*dist2/max(1e-8f,projected);
-}
-bool occluded(World scene, float3 origin, float3 d, float distance, float time, float start=0) {
-    Query test;
-    test.assume_geometry_type(geometry_type::triangle);
-    test.accept_any_intersection(!has_alpha);
-    ray shadow(origin,d,start,before_light(distance));
-    if (visible_hit(test,shadow,scene,2u,time).type != intersection_type::none) return true;
-#if SPECIALIZE
-    if (has_spheres && sphere_occluded(scene.spheres,shadow,2u,time)) return true;
-#endif
-    return false;
-}
-// Incoherent glass plate. One Beer traversal is D, interface power R.
-// The first exit has power D*(1-R)^2. Every subsequent round trip
-// multiplies it by (RD)^2. The reflected branch has an extra RD.
-struct PanePower { float3 tau, rho; };
-PanePower plate_response(device const Object &o,float ci) {
-    DielectricBoundary f=dielectric_boundary(ci,1.f/o.medium.w);
-    float3 R=has_film && o.film.x>0 ? coat_fresnel(ci,o) : float3(f.reflectance);
-    float3 D=exp(-o.medium.rgb*(o.cone.x/max(.00001f,f.cos_t)));
-    float3 T=D*((1-R)*(1-R))/max(float3(1e-8f),1-R*R*D*D);
-    return PanePower{T,R*(1+D*T)};
-}
-// Keep the segment on the same ray. Advancing its lower bound also avoids
-// hitting the other triangle on a shared diagonal a second time.
-float past_pane(float t) { return t+max(0x1p-19f,t*0x1p-18f); }
-
-// The BSDF accounts for the complete cylinder. If a ray turns inward,
-// skip ONLY the nearest, oppositely wound wall of this instance within
-// a local chord. Another hair in this mesh presents an entry, not an exit.
-// Sweep's outward faces are CCW. At an entry, skip only a back face.
-float fiber_exit(World scene,device const Object *objects,Lobes m,float3 p,float3 l,
-                 float end,float time,uint mask) {
-    if (!is_fiber(m) || dot(l,m.facet)>=0) return 0;
-    float reach=3*abs(m.fiberRadius)/max(.01f,length(cross(l,m.frame.b)));
-    Query q;
-    q.assume_geometry_type(geometry_type::triangle);
-    auto h=visible_hit(q,ray(p,l,0.f,min(reach,end)),scene,mask,time);
-    if (h.type==intersection_type::none || objects+h.instance_id!=m.material ||
-        h.triangle_front_facing==(m.fiberRadius>0)) return 0;
-    return min(end,past_pane(h.distance));
-}
-
-// Directional deep transmittance for the two-stream closure. Count actual
-// walls in the same bundle (two per shaft), integrating half the mean
-// projected chord pi/2 per wall. Never jump a different object. At the
-// work bound, ordinary visibility or the next path vertex takes over.
-float fiber_bundle_exit(World scene,device const Object *objects,Lobes m,float3 p,float3 l,
-                        float end,float time,uint mask,thread float3 &throughput) {
-    float start=fiber_exit(scene,objects,m,p,l,end,time,mask);
-    if (!is_fiber(m) || m.strand.globalShare<=0 || m.strand.diffuse<.001f || start>=end) return start;
-    Query q;
-    q.assume_geometry_type(geometry_type::triangle);
-    uint walls=0;
-    [[unroll(1)]] for (;walls<16;++walls) {
-        auto h=visible_hit(q,ray(p,l,start,end),scene,mask,time);
-        if (h.type==intersection_type::none || objects+h.instance_id!=m.material) break;
-#if SPECIALIZE
-        if (has_spheres && sphere_occluded(scene.spheres,ray(p,l,start,h.distance),mask,time)) break;
-#endif
-        start=min(end,past_pane(h.distance));
-        if (start>=end) { ++walls; break; }
-    }
-    if (walls) {
-        float co=sqrt(1-sq(m.strand.sine/1.55f));
-        float ci=sqrt(1-sq(dot(l,m.frame.b)/1.55f));
-        throughput*=exp(m.strand.optical*(co/ci*(pi/8)*float(walls)));
-    }
-    return start;
-}
-
-// A measured coverage map stays on the plate as the view reverses.
-// The negative face was wound with -u. Undo its sign here. Width is
-// a world-space cone; point connections use the base level.
-float pane_clean(device const Object &o,device const MapBank &bank,float3 p,float ci,float width) {
-    float tau=o.lamp.x;
-    if (tau<=0) return 1.f;
-    if (o.maps.z>0) {
-        float3 r=p-o.origin.xyz;
-        float2 uv=.5f+float2(o.cone.w*dot(r,o.nx.xyz),-dot(r,o.ny.xyz));
-        float footprint=width/max(.054f,ci);
-        MapUV st={uv,float2(footprint*length(o.nx.xyz),0),float2(0,footprint*length(o.ny.xyz))};
-        tau*=image_map(bank,o.maps.z,st,false).r;
-        if (tau<=0) return 1.f;
-    }
-    return exp(-tau/max(1e-5f,ci));
-}
-
-#if !BS_SURFACE_ONLY
-// Native 3D heterogeneous solid medium sampling & ratio-tracking shadow transmittance.
-// Channel contract: R = scatter, G = absorption, B = emission, A = density/mask in [0, 1].
-constexpr sampler kVol3dSampler(coord::normalized, address::clamp_to_edge, filter::linear);
-struct HeteroSample {
-    float s;
-    float3 a, e;
-};
-
-inline void hetero_to_local_ray(device const Object &o, float time, float3 origin, float3 dir,
-                                thread float3 &lo, thread float3 &ld) {
-    float3x3 B = object_basis(o, time);
-    float3 org = o.origin.xyz;
-#if MOVING
-    if (o.closeOrigin.w > 0) org = mix(org, o.closeOrigin.xyz, time);
-#endif
-    float3 inv = 1.f / max(float3(dot(B[0], B[0]), dot(B[1], B[1]), dot(B[2], B[2])), float3(1e-20f));
-    lo = ((origin - org) * B) * inv;
-    ld = (dir * B) * inv;
-}
-
-inline HeteroSample hetero_sample(device const MapBank &bank, device const HeteroMedium &m, float3 localPos) {
-    float3 halfExt = max(m.half_sigma_s.xyz, float3(1e-6f));
-    float3 uvw = (localPos - m.center_majorant.xyz) / (2.f * halfExt) + 0.5f;
-    float4 v = float4(bank.volumes[m.meta.x].sample(kVol3dSampler, uvw));
-    float mask = saturate(v.w);
-    HeteroSample h;
-    h.s = max(v.x, 0.f) * mask * m.half_sigma_s.w;
-    h.a = m.sigma_a_base_g.xyz + max(v.y, 0.f) * mask * m.sigma_a_scale_frost.xyz;
-    h.e = max(v.z, 0.f) * mask * m.emit_color_scale.w * m.emit_color_scale.xyz;
-    return h;
-}
-
-inline float3 hetero_transmittance(device const MapBank &bank, device const HeteroMedium &m,
-                                   device const Object &o, float time, float3 origin, float3 dir,
-                                   float dist, uint key) {
-    if (dist <= 0.f) return float3(1.f);
-    float maj = max(m.center_majorant.w, 1e-6f);
-    float3 lo, ld;
-    hetero_to_local_ray(o, time, origin, dir, lo, ld);
-    float3 tr = float3(1.f);
-    float t = 0.f;
-    uint steps = min(m.meta.y, 256u);
-    for (uint i = 0u; i < steps; ++i) {
-        key = hash32(key + 0x9e3779b9u);
-        float u = (float(key >> 9) + 0.5f) * 0x1p-23f;
-        t -= log(1.f - u) / maj;
-        if (t >= dist) break;
-        HeteroSample h = hetero_sample(bank, m, lo + t * ld);
-        tr *= max(1.f - (h.s + h.a) / maj, 0.f);
-        if (max(tr.x, max(tr.y, tr.z)) <= 1e-4f) return float3(0.f);
-    }
-    return tr;
-}
-#endif
-
-// BS_DRAW_TRANSPARENT_SHADOWS_BIT (origin.w bit 9) on ordinary instances.
-constant uint transparent_shadows_bit=1u<<9;
-inline bool has_transparent_shadows(device const Object &o) {
-    return o.finish.w==0 && (uint(o.origin.w)&transparent_shadows_bit)!=0u;
-}
-
-inline float3 shadow_segment_tau(device const Object &o,device const MapBank &bank,World scene,
-                                 float3 p,float3 d,float t0,float t1,float time,uint step) {
-    float seg=max(0.f,t1-t0);
-    if (seg<=0.f) return float3(1.f);
-#if !BS_SURFACE_ONLY
-    device const HeteroMedium *hm=(has_hetero_medium && o.finish.w==0) ? medium_lookup(bank,o.label.x) : nullptr;
-    if (hm) {
-        uint skey=hash32(as_type<uint>(p.x)^(as_type<uint>(p.y)*0x9e3779b9u)^(as_type<uint>(p.z)*0x85ebca6bu)^
-            (step*0x27d4eb2fu)^scene.coverage.key);
-        return hetero_transmittance(bank,*hm,o,time,p+t0*d,d,seg,skey);
-    }
-#else
-    (void)bank; (void)scene; (void)p; (void)d; (void)time; (void)step;
-#endif
-    return any(o.medium.rgb>0.f) ? exp(-o.medium.rgb*seg) : float3(1.f);
-}
-
-float3 visibility(World scene,device const Object *objects,device const MapBank &bank,float3 p,float3 d,float dist,
-                  float time,float start=0,uint ignore=0,bool clear_shadow=false) {
-    if (!has_panes && !has_hetero_medium && !ignore && !clear_shadow)
-        return occluded(scene,p,d,dist,time,start) ? float3(0) : float3(1);
-    Query test;
-    test.assume_geometry_type(geometry_type::triangle);
-    float3 tau=1;
-    float end=before_light(dist);
-    MediumStack media=medium_empty();
-    float segStart=start;
-    uint transHits=0u;
-    [[unroll(1)]] for (uint i=0;i<32;++i) {
-        auto h=visible_hit(test,ray(p,d,start,end),scene,2u,time);
-        uint inst=h.type==intersection_type::none ? ~0u : h.instance_id;
-        float hdist=h.type==intersection_type::none ? end : h.distance;
-        bool front=h.type==intersection_type::none ? true : h.triangle_front_facing;
-        bool isSphere=false;
-        float3 sphereN=float3(0.f);
-#if SPECIALIZE
-        if (has_spheres) {
-            SphereQueryHit sh=sphere_query_closest(scene.spheres,ray(p,d,start,hdist),2u,hdist,time);
-            if (sh.hit) {
-                inst=sh.instance_id;
-                hdist=sh.distance;
-                float3 hp=p+hdist*d;
-                sphereN=sphere_hit_frame(scene.spheres,sh.primitive_id,time,-d,hp);
-                front=dot(sphereN,d)<0.f;
-                isSphere=true;
-            }
-        }
-#endif
-        if (inst==~0u) return tau;
-        device const Object &o=objects[inst];
-        uchar hitPrio=obj_dielectric_priority(bank,o);
-        if (ignore && o.finish.w==0 && ((uint(o.origin.w)>>1u)&255u)==ignore) {
-            start=past_pane(hdist);
-            if (start>=end) return tau;
-            continue;
-        }
-        if (o.finish.w==-6) {
-            // The two optical faces of a moving chip share one instance.
-            // Pay half of the closed-slab loss at each crossing. The torn
-            // edge is real geometry and still cuts a direct connection.
-            float3 a=mix(o.x.xyz,o.closeX.xyz,time);
-            float3 b=mix(o.y.xyz,o.closeY.xyz,time);
-            float ci=saturate(abs(dot(d,normalize(cross(a,b)))));
-            tau*=sqrt(plate_response(o,ci).tau);
-        } else if (o.finish.w==-4) {
-            // Keep the next-event endpoint. A static pane has separately
-            // oriented faces; pay its full response once on entry.
-            float ci=-dot(d,o.z.xyz);
-            if (ci>0) {
-                tau*=plate_response(o,ci).tau;
-                if (o.lamp.x>0) tau*=pane_clean(o,bank,p+hdist*d,ci,hdist*.0015f);
-            }
-#if !BS_SURFACE_ONLY
-        } else if (has_hetero_medium && o.finish.w==0 && o.medium.w==1.f && medium_lookup(bank,o.label.x)!=nullptr) {
-            // Index-matched open-air Vol3D: zero Fresnel loss, attenuate strictly by voxel transmittance.
-            int cur=medium_top(media);
-            if (cur>=0) tau*=shadow_segment_tau(objects[cur],bank,scene,p,d,segStart,hdist,time,i);
-            else if (!front) tau*=shadow_segment_tau(o,bank,scene,p,d,segStart,hdist,time,i);
-            if (front) medium_push(media,int(inst),hitPrio);
-            else medium_remove(media,int(inst));
-            segStart=hdist;
-#endif
-        } else if (has_transparent_shadows(o) && obj_is_dielectric(o,hitPrio) && o.lamp.w>0.f) {
-            if (o.media.w>0.f) {
-                if (++transHits>8u) return 0;
-                DielectricBoundary b=dielectric_boundary(1.f,1.f/o.medium.w);
-                float3 R=(has_film && o.film.x>0 ? coat_fresnel(1.f,o) : float3(b.reflectance))*saturate(o.surface.z);
-                float3 T=exp(-o.medium.rgb*o.media.w);
-                float3 omR=1.f-R;
-                tau*=((omR*omR)*T/max(float3(1.f)-(R*R)*(T*T),float3(1e-6f)))*o.lamp.w;
-            } else {
-                int cur=medium_top(media), hitId=int(inst);
-                bool falseB=medium_false_boundary(media,hitId,hitPrio,front);
-                float eta=falseB ? 1.f : medium_eta(objects,media,cur,hitId,hitPrio,o.medium.w,front,false,0.f);
-                if (abs(eta-1.f)>=1e-4f) {
-                    if (++transHits>8u) return 0;
-                    float f0=sq((eta-1.f)/(eta+1.f));
-                    float ci=1.f;
-                    if (isSphere) ci=abs(dot(d,sphereN));
-                    else if (scene.coverage.vertices && scene.coverage.indices) {
-                        Facet sf=surface_facet(o,scene.coverage.vertices+o.span.x,
-                                               scene.coverage.indices+o.span.z+3*h.primitive_id,
-                                               h.triangle_barycentric_coord,time);
-                        ci=abs(dot(d,sf.geometric));
-                    }
-                    float F=min(f0+(1.f-f0)*pow5(1.f-saturate(ci)),0.92f);
-                    tau*=1.f-F;
-                }
-                if (cur>=0) tau*=shadow_segment_tau(objects[cur],bank,scene,p,d,segStart,hdist,time,i);
-                else if (!front) tau*=shadow_segment_tau(o,bank,scene,p,d,segStart,hdist,time,i);
-                if (front) {
-                    medium_push(media,hitId,hitPrio);
-                } else {
-                    medium_remove(media,hitId);
-                    if (!falseB) {
-                        tau*=o.lamp.w;
-#if !BS_SURFACE_ONLY
-                        bool hasHm=has_hetero_medium && medium_lookup(bank,o.label.x)!=nullptr;
-#else
-                        bool hasHm=false;
-#endif
-                        if (!hasHm && !any(o.medium.rgb>0.f)) tau*=o.base.rgb;
-                    }
-                }
-                segStart=hdist;
-            }
-        } else if (clear_shadow && obj_is_dielectric(o,hitPrio) && o.optic.z==0) {
-            if (o.finish.w==0 && o.media.w>0) {
-                if (o.lamp.w<=0) return 0;
-                // For clear shadows evaluate the two-interface
-                // Fabry-Perot slab at normal incidence (matching solid clear_shadow's f0
-                // convention and staying valid on curved/non-planar thin-wall meshes).
-                DielectricBoundary b=dielectric_boundary(1.f,1.f/o.medium.w);
-                float3 R=(has_film && o.film.x>0 ? coat_fresnel(1.f,o) : float3(b.reflectance))*saturate(o.surface.z);
-                float3 T=exp(-o.medium.rgb*o.media.w);
-                float3 omR=1.f-R;
-                tau*=((omR*omR)*T/max(float3(1.f)-(R*R)*(T*T),float3(1e-6f)))*o.lamp.w;
-            } else {
-                float f0=sq((o.medium.w-1)/(o.medium.w+1));
-                tau*=1-f0;
-                if (!front) {
-#if !BS_SURFACE_ONLY
-                    device const HeteroMedium *hm=(has_hetero_medium && o.finish.w==0) ? medium_lookup(bank,o.label.x) : nullptr;
-                    if (hm) {
-                        uint skey=hash32(as_type<uint>(p.x)^(as_type<uint>(p.y)*0x9e3779b9u)^(as_type<uint>(p.z)*0x85ebca6bu)^
-                            (i*0x27d4eb2fu)^scene.coverage.key);
-                        tau*=hetero_transmittance(bank,*hm,o,time,p+start*d,d,max(0.f,hdist-start),skey);
-                    } else
-#endif
-                    if (any(o.medium.rgb>0)) tau*=exp(-o.medium.rgb*max(0.f,hdist-start));
-                    else tau*=o.base.rgb;
-                }
-            }
-        } else return 0;
-        start=past_pane(hdist);
-        if (start>=end) return tau;
-    }
-    return 0;
-}
-
 float3 point_flux(device const Object &light,float3 outgoing,float distance2,device const MapBank &bank) {
     float cone=light.cone.y<0 ? 1.f : smoothstep(light.cone.y,light.cone.x,dot(outgoing,light.z.xyz));
     if (has_maps && light.lamp.y>0) cone*=point_ies_gain(light,outgoing,bank);
@@ -440,17 +57,18 @@ float3 pane_dust(World scene,device const Object *objects,device const MapBank &
     for (uint j=0;j<uint(cam.limits.y);++j) {
         device const Object &lamp=objects[j];
         if (lamp.lamp.x<=0 || lamp.finish.w==4 || lamp.finish.w==6) continue;
-        float3 point=lamp.origin.xyz+(xy.x-.5f)*lamp.x.xyz+(xy.y-.5f)*lamp.y.xyz;
+        bool isPoint=lamp.finish.w==8;
+        float3 point=isPoint ? lamp.origin.xyz : lamp.origin.xyz+(xy.x-.5f)*lamp.x.xyz+(xy.y-.5f)*lamp.y.xyz;
         float3 start=dot(point-p,n)>0 ? ray_origin(p,n) : ray_origin(p-thick*n,-n);
         float3 delta=point-start;
         float dd=dot(delta,delta);
         if (dd<=1e-9f) continue;
         float invDist=rsqrt(dd);
         float3 l=delta*invDist;
-        float omega=min(2*pi,abs(dot(lamp.z.xyz,l))*lamp.nx.w/dd);
-        float3 light=emitted(lamp,point,-l,bank,width*invDist);
-        if (peak(light)<=0) continue;
-        sum+=visibility(scene,objects,bank,start,l,dd*invDist,time)*light*(omega*lamp.lamp.x);
+        float3 flux=isPoint ? point_flux(lamp,-l,dd,bank)
+                            : emitted(lamp,point,-l,bank,width*invDist)*min(2*pi,abs(dot(lamp.z.xyz,l))*lamp.nx.w/dd);
+        if (peak(flux)<=0) continue;
+        sum+=visibility(scene,objects,bank,start,l,dd*invDist,time,0,lamp_ignore(lamp))*flux*lamp.lamp.x;
     }
     return sum*(.25f/pi);
 }
@@ -503,6 +121,13 @@ struct AeMemo {
     bool clip, valid;
 };
 
+#if !BS_SURFACE_ONLY
+inline bool ae_memo_eligible(constant AetherUni &au) {
+    return au.micro.z > 0.f ||
+           (int(au.mode.x + 0.5f) == 2 && (uint(au.mode.y) & (32u | 64u | 256u)) == 32u &&
+            au.ext.look0.x > 0.5f);
+}
+#endif
 inline bool ae36_near(float3 o, float3 d, float t, float angle) {
     float3 delta = o + t*d;
     return dot(delta,delta) <= sq(angle*t);
@@ -527,6 +152,32 @@ struct PaneSplit {
     bool rough;
 };
 
+float3 sky_radiance(constant Camera &cam, float3 dir);
+float3 env_miss(texture2d<half,access::sample> image, device const float *cdf, constant Camera &cam, float3 d, float pdf);
+inline float3 fog_horizon_sky(constant Camera &cam, texture2d<half,access::sample> env, device const float *cdf, float3 dir) {
+    float3 hd=float3(dir.x,max(dir.y,0.f),dir.z);
+    float hl=length(hd);
+    hd=hl>1e-6f ? hd/hl : float3(0.f,1.f,0.f);
+    float3 sky=sky_radiance(cam,hd);
+    if (!has_dome || cam.env.w==0) return sky;
+    if (dir.y<0.f && hl>1e-6f) {
+        float sp=min(-dir.y*1.8f,0.36f);
+        if (sp>=1e-4f) {
+            // Smooth HDRI horizon azimuthally below y=0 so cloud edges do not extrude as vertical curtains.
+            const float wt[5]={0.06f,0.24f,0.40f,0.24f,0.06f};
+            float step=sp*0.5f;
+            float3 acc=float3(0.f);
+            for (int i=0;i<5;++i) {
+                float a=float(i-2)*step, ca=cos(a), sa=sin(a);
+                float3 rd=float3(hd.x*ca-hd.z*sa,0.f,hd.x*sa+hd.z*ca);
+                acc+=wt[i]*env_miss(env,cdf,cam,rd,0.f);
+            }
+            return sky+acc;
+        }
+    }
+    return sky+env_miss(env,cdf,cam,hd,0.f);
+}
+
 void pass_panes(World scene,device const Object *objects,TieTable order,thread ray &r,thread PathHit &hit,
                 uint depth,thread uint &mask,float time,Net net,uint seed,uint s,thread float3 &weight,thread float &pdf,
                 device const MapBank &bank,constant Camera &cam,
@@ -539,17 +190,24 @@ void pass_panes(World scene,device const Object *objects,TieTable order,thread r
                 thread float3 &specular,thread float3 &volume,thread bool &reflectedPane,float2 fields,
                 thread PaneSplit *splits,thread uint &splitCount,thread float4 *volHit = nullptr,
                 thread AeMemo *memo = nullptr,thread float3 *eyeVolume = nullptr,
-                thread float *transmission = nullptr) {
+                thread float *transmission = nullptr,
+                constant TraceExtra *fogExtra = nullptr,float fogDist = 0.f,float fogOp = 0.f,
+                texture2d<half,access::sample> env = {},device const float *cdf = nullptr,
+                thread float *volTr = nullptr) {
     float walked=0;
     [[unroll(1)]] for (uint i=0;i<32;++i) {
         float end=hit.instance_id==~0u ? INFINITY : hit.distance;
         float3 before=volume;
         if (has_local_light && fields.y>0 && (!depth || (depth==1 && pdf==0))) {
             float u=nested(net.c,seed+0x391b31u+i*7177u,s).x;
+            float sb=(fogExtra && fogExtra->fog0.x>0.f) ? fogExtra->fog3.y : 0.f;
+            float3 sh=sb>0.f ? fog_horizon_sky(cam,env,cdf,r.direction) : float3(0.f);
 #if !BS_SURFACE_ONLY
-            mist_segment(objects,fields,r,end,time,u,weight,volume,aether.excl,uint(aether.gndRad.w));
+            mist_segment(objects,fields,r,end,time,u,weight,volume,aether.excl,uint(aether.gndRad.w),
+                         fogExtra,uint(cam.limits.y),fogDist+walked,fogOp,sh,sb);
 #else
-            mist_segment(objects,fields,r,end,time,u,weight,volume);
+            mist_segment(objects,fields,r,end,time,u,weight,volume,nullptr,0u,
+                         fogExtra,uint(cam.limits.y),fogDist+walked,fogOp,sh,sb);
 #endif
         }
         bool atPane = hit.instance_id!=~0u && objects[hit.instance_id].finish.w==-4.f;
@@ -559,12 +217,21 @@ void pass_panes(World scene,device const Object *objects,TieTable order,thread r
         CryoRay q = {};
         if (has_cryo && scatter) q=cryo_ray(cold,r,end,pitch,width+walked*pitch);
         if (thermal || q.mask) {
+            float preVol = (volTr && !depth) ? lum(weight) : 0.f;
             float u=nested(net.c,seed+0x882du+i*5963u,s).w;
             uint vseed = seed ^ (s * 0x85ebca6bu) ^ (i * 0x27d4eb2fu) ^ 0x517cc1b7u;
             // A whole-steam memo cannot represent the order or attenuated
             // sources along a cold chord. Misses still take the original path.
-            if (!q.mask && !depth && !i && memo!=nullptr && volHit!=nullptr && (uint(aether.mode.y)&64u)==0u && plume_count(bank)<=1u && aether.micro.z>0.f && !atPane) {
-                float2 chord = air_chord(cam,r.origin,r.direction,INFINITY);
+            if (!q.mask && !depth && !i && memo!=nullptr && volHit!=nullptr && (uint(aether.mode.y)&64u)==0u && plume_count(bank)<=1u && ae_memo_eligible(aether) && !atPane) {
+                float2 chord;
+                if (plume_count(bank) == 1u) {
+                    device const PlumeGpuDesc &pd0 = plume_table(bank)->slot[0];
+                    chord = pd0.activeCenter.w > 0.5f
+                        ? ae_box_chord(pd0.center.xyz, pd0.extent.xyz, r.origin, r.direction, INFINITY)
+                        : float2(0.f);
+                } else {
+                    chord = air_chord(cam, r.origin, r.direction, INFINITY);
+                }
                 float stop = min(end,chord.y);
                 if (stop>chord.x) {
                     bool clip = end<chord.y;
@@ -583,14 +250,19 @@ void pass_panes(World scene,device const Object *objects,TieTable order,thread r
                     }
                 }
             } else if (!depth || pdf==0) {
-                thermal_segment(scene,objects,bank,q,hot,soot,sootDir,majorant,r5Ord,r5Lut,aether,cam,r,end,time,u,vseed,
-                                weight,volume,mx,pitch,(!depth && !i) ? volHit : nullptr);
+                if (has_thermal && plume_count(bank) > 1u)
+                    thermal_segment_multi(scene,objects,bank,q,hot,soot,sootDir,aether,cam,r,end,time,u,vseed,
+                                          weight,volume,pitch,(!depth && !i) ? volHit : nullptr,mx.lut,depth>0u);
+                else
+                    thermal_segment(scene,objects,bank,q,hot,soot,sootDir,majorant,r5Ord,r5Lut,aether,cam,r,end,time,u,vseed,
+                                    weight,volume,mx,pitch,(!depth && !i) ? volHit : nullptr,depth>0u);
             } else if (any(mirrorShare>0)) {
                 float3 reflected=0;
                 thermal_segment(scene,objects,bank,q,hot,soot,sootDir,majorant,r5Ord,r5Lut,aether,cam,r,end,time,u,vseed,
-                                weight,reflected,mx,pitch);
+                                weight,reflected,mx,pitch,nullptr,true);
                 volume+=mirrorShare*reflected;
-            } else weight*=thermal_shadow_all(bank,hot,cam,r.origin,r.direction,end,time,u);
+            } else weight*=thermal_shadow_all(bank,hot,cam,r.origin,r.direction,end,time,u,nullptr,0u,false,aether.ext.look1.w);
+            if (preVol > 1.e-8f) { float postVol = lum(weight); if (postVol < preVol) *volTr *= saturate(postVol / preVol); }
         }
         if (has_cryo && !scatter) weight*=exp(-cryo_tau(cold,r.origin,r.direction,end));
 #endif
@@ -646,7 +318,7 @@ void pass_panes(World scene,device const Object *objects,TieTable order,thread r
             float3 D=exp(-o.medium.rgb*leg);
             float3 front=R, pass=(1-R)*(1-R)*D, ghost=pass*R*D;
             float3 tail=(1-R)*R*R*D*D;
-            if (!depth) {
+            if (!depth && !(fogExtra && fogExtra->fog0.x>0.f)) {
                 float3 light=0;
                 pane_aperture(scene,objects,order,bank,ray_origin(p,n),mirror,time,pitch,walked,front,light);
                 pane_aperture(scene,objects,order,bank,ray_origin(back,n),mirror,time,pitch,walked+2*leg*inv,ghost,light);
@@ -721,16 +393,6 @@ void pass_panes(World scene,device const Object *objects,TieTable order,thread r
     weight=0;
     hit.instance_id=~0u;
 }
-float phase_hg(float mu, float g) {
-    float d = max(.000001f,1+g*g-2*g*clamp(mu,-1.f,1.f));
-    return ((1-g*g)*(.25f/pi))*(rsqrt(d)/d);
-}
-float3 phase_direction(float3 d, float g, float2 u) {
-    float mu = abs(g)<.001f ? 2*u.x-1 : (1+g*g-sq((1-g*g)/(1-g+2*g*u.x)))/(2*g);
-    float2 xy = polar(u.y)*sqrt(saturate(1-mu*mu));
-    float3 t=basis_x(d);
-    return normalize(mu*d+xy.x*t+xy.y*cross(d,t));
-}
 float3 cone_direction(float3 axis, float height, float2 u) {
     float h = u.x*height;
     float2 xy = polar(u.y)*sqrt(h*(2-h));
@@ -766,50 +428,11 @@ bool sample_point_sphere(device const Object &lamp, float3 origin, float2 u,
     gain = 1.f;
     return true;
 }
-// Closed-form exponential + height-falloff distance fog along [start_m, tHit].
-// Uses max(u0, u1) and du = |u0 - u1| >= 0 so exp(-du) never overflows in either direction.
-float3 analytic_fog(constant TraceExtra &extra, device const Object *objects, uint lightCount,
-                    float3 origin, float3 dir, float tHit, thread float &opacity) {
-    opacity = 0.f;
-    float density = extra.fog0.x, falloff = extra.fog0.y, baseY = extra.fog0.z, t0 = max(0.f, extra.fog0.w);
-    float maxOp = extra.fog1.w;
-    if (density <= 0.f || maxOp <= 0.f || tHit <= t0) return float3(0.f);
-    float len = tHit - t0;
-    float tau;
-    if (falloff <= 0.f) {
-        tau = density * len;
-    } else {
-        float y0 = origin.y + t0 * dir.y;
-        float y1 = origin.y + tHit * dir.y;
-        float u0 = -falloff * (y0 - baseY);
-        float u1 = -falloff * (y1 - baseY);
-        float um = max(u0, u1);
-        if (um < -80.f) return float3(0.f);
-        float du = abs(u0 - u1);
-        float phi = du < 1e-4f ? (1.f - 0.5f * du + du * du * (1.f / 6.f)) : ((1.f - exp(-min(du, 80.f))) / du);
-        tau = um > 80.f ? 1e30f : (density * len * exp(um) * phi);
-    }
-    opacity = tau > 80.f ? maxOp : min(maxOp, 1.f - exp(-max(0.f, tau)));
-    if (opacity <= 0.f) return float3(0.f);
-    float3 inscatter = extra.fog1.rgb;
-    float sunScale = extra.fog2.x;
-    if (sunScale > 0.f && has_lights) {
-        float g = extra.fog2.y, g2 = g * g;
-        for (uint j = 0u; j < lightCount; ++j) {
-            device const Object &lamp = objects[j];
-            if (lamp.finish.w != 6) continue;
-            float mu = dot(dir, normalize(-lamp.z.xyz));
-            float denom = max(1e-4f, 1.f + g2 - 2.f * g * mu);
-            float hg = (1.f - g2) / (4.f * pi * denom * sqrt(denom));
-            inscatter += lamp.emit.rgb * (sunScale * hg);
-        }
-    }
-    return inscatter;
-}
 float3 sky_radiance(constant Camera &cam, float3 dir) {
     return cam.sky.rgb+cam.dome.rgb*pow(saturate(dir.y),cam.dome.w);
 }
-float3 distant_disk(device const Object *objects, uint count, float3 dir, float pdf, uint explicitSun, bool skipCaustic = false) {
+float3 distant_disk(device const Object *objects, uint count, float3 dir, float pdf, uint explicitSun,
+                    bool skipCaustic = false, thread LightGroups *lg = nullptr, float3 lgScale = float3(0)) {
     float3 sky=0;
     for (uint j=0;j<count;++j) {
         if (pdf>0 && j+1==explicitSun) continue;
@@ -821,7 +444,9 @@ float3 distant_disk(device const Object *objects, uint count, float3 dir, float 
         float oneMinusC=1-c;
         float omega=(2*pi)*oneMinusC;
         float balance=pdf>0 ? mis(pdf,sun.ny.w/omega) : 1.f;
-        sky+=sun.emit.rgb*(balance/(pi*oneMinusC*(1+c)));
+        float3 part=sun.emit.rgb*(balance/(pi*oneMinusC*(1+c)));
+        sky+=part;
+        lg_add(lg,object_light_group(sun),lgScale*part);
     }
     return sky;
 }

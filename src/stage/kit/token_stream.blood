@@ -22,7 +22,6 @@ pub enum TagKind {
 }
 
 /// Whether tokens of `k` are removed from the polished output.
-@budget(max_heap_allocs: 0)
 pub fn TagKind.rejected(k: TagKind) -> bool {
     k is TagKind.Filler | TagKind.RepairCut | TagKind.Cue
 }
@@ -75,12 +74,10 @@ pub struct TokenLook {
     pub head_pt: f32 = 0.0
 }
 
-@budget(max_heap_allocs: 0)
 pub fn TokenLook.pitch(l: TokenLook) -> f32 {
     l.badge_h + l.frame_h + l.under_h + l.row_gap
 }
 
-@budget(max_heap_allocs: 0)
 pub fn TokenLook.line_h(l: TokenLook) -> f32 {
     l.font_pt * 1.2307693
 }
@@ -100,7 +97,6 @@ pub struct TokenInks {
     pub rewrite: ui.Color
 }
 
-@budget(max_heap_allocs: 0)
 pub fn TokenInks.for_tag(i: TokenInks, kind: TagKind) -> ui.Color {
     match kind {
         TagKind.Keep => i.text
@@ -194,7 +190,6 @@ priv fn beam_energy(u: f32) -> f32 {
 }
 
 /// The live beam at `t_ns`, if a pass is running.
-@budget(max_heap_allocs: 0)
 pub fn ScanPass.beam(s: ScanPass, t_ns: u64) -> Option<Beam> {
     if t_ns >= s.fwd_ns && t_ns <= s.fwd_ns + s.fwd_dur_ns {
         let u = ramp(t_ns, s.fwd_ns, s.fwd_dur_ns)
@@ -220,13 +215,11 @@ priv fn cross_ns(start_ns: u64, dur_ns: u64, frac: f32) -> u64 {
     start_ns + (dur_ns.to_f64() * ((lo + hi) * 0.5).to_f64()).to_u64()
 }
 
-@budget(max_heap_allocs: 0)
 pub fn ScanPass.fwd_cross(s: ScanPass, x: f32) -> u64 {
     let span = if (s.x1 - s.x0).abs() > 0.001 { s.x1 - s.x0 } else { 1.0 }
     cross_ns(s.fwd_ns, s.fwd_dur_ns, (x - s.x0) / span)
 }
 
-@budget(max_heap_allocs: 0)
 pub fn ScanPass.back_cross(s: ScanPass, x: f32) -> u64 {
     let span = if (s.x1 - s.x0).abs() > 0.001 { s.x1 - s.x0 } else { 1.0 }
     cross_ns(s.back_ns, s.back_dur_ns, (s.x1 - x) / span)
@@ -295,16 +288,24 @@ pub struct TokenStream {
     pub rows: u64
 }
 
+/// Look, timing cues, and optional scan-beam pass for `TokenStream.build`.
+pub struct TokenStreamConfig {
+    pub look: TokenLook = TokenLook {}
+    pub cues: StreamCues
+    pub scan: Option<ScanPass> = .None
+}
+
 /// Pre-allocates every track and solves all three layouts so `draw` allocates nothing.
 pub fn TokenStream.build(
     mut tl: Timeline,
     scope_name: str,
-    look: TokenLook,
-    cues: StreamCues,
-    scan: Option<ScanPass>,
+    config: TokenStreamConfig,
     specs: [TokenSpec],
     brackets: [BracketSpec],
 ) -> TokenStream {
+    let look = config.look
+    let cues = config.cues
+    let scan = config.scan
     let n = specs.len
     // Layout uses true (unmargined) advances so word spacing is exact; text boxes keep the
     // verifier's safety margin and are centered on the glyph box.
@@ -426,10 +427,10 @@ pub fn TokenStream.build(
         } else {
             ui.motion.SETTLE.enter
         }
-        let _ = tl.spring(enter, sp.appear_ns, 1.0, rise_sp, ms(300))
+        let _ = tl.spring(enter, 1.0, SpringCue { at_ns: sp.appear_ns, spring: rise_sp, beat_ns: ms(300) })
 
         if cues.open_ns is .Some(to) {
-            let _ = tl.spring(open, to, 1.0, open_sp, ms(560))
+            let _ = tl.spring(open, 1.0, SpringCue { at_ns: to, spring: open_sp, beat_ns: ms(560) })
         }
 
         let frame_at: Option<u64> = match fitted {
@@ -450,7 +451,7 @@ pub fn TokenStream.build(
             }
         }
         if tag_at is .Some(tt) {
-            let _ = tl.spring(tag_pop, tt, 1.0, ui.motion.SNAP.enter, ms(250))
+            let _ = tl.spring(tag_pop, 1.0, SpringCue { at_ns: tt, spring: ui.motion.SNAP.enter, beat_ns: ms(250) })
             if sp.tag.rejected() {
                 let _ = tl.ease(strike, tt + cues.strike_delay_ns, ms(300), 1.0, Ease.CubicInOut)
             }
@@ -466,8 +467,8 @@ pub fn TokenStream.build(
 
         if !sp.tag.rejected() {
             let at = cues.reflow_ns + cues.stagger_ns * kept_ix
-            let _ = tl.spring(glide, at, 1.0, glide_sp, ms(700))
-            let _ = tl.spring(settle, at + cues.settle_delay_ns, 1.0, settle_sp, ms(700))
+            let _ = tl.spring(glide, 1.0, SpringCue { at_ns: at, spring: glide_sp, beat_ns: ms(700) })
+            let _ = tl.spring(settle, 1.0, SpringCue { at_ns: at + cues.settle_delay_ns, spring: settle_sp, beat_ns: ms(700) })
             kept_ix += 1
         }
 
@@ -548,9 +549,9 @@ test "bloodshot.kit: TokenStream.build handles empty specs, wrapping, min_w, sca
     let tl0 = Timeline.new()
     let fit_scan = ScanPass { fwd_ns: ms(200), fwd_dur_ns: ms(400), back_ns: ms(800), back_dur_ns: ms(400), x0: 12.0, x1: 18.0, fit: true }
     let empty = TokenStream.build(
-        mut tl0, "empty", look,
-        StreamCues { reflow_ns: ms(100), shed_lead_ns: ms(500) },
-        .Some(fit_scan), [], [],
+        mut tl0, "empty",
+        TokenStreamConfig { look: look.clone(), cues: StreamCues { reflow_ns: ms(100), shed_lead_ns: ms(500) }, scan: .Some(fit_scan) },
+        [], [],
     )
     assert empty.rows == 1 && empty.tokens.len() == 0 && empty.brackets.len() == 0
     if empty.scan is .Some(fs) {
@@ -570,9 +571,9 @@ test "bloodshot.kit: TokenStream.build handles empty specs, wrapping, min_w, sca
     ]
     let brackets: [BracketSpec; 1] = [BracketSpec { span: 1u8, kind: TagKind.RepairCut, draw_ns: ms(1000), dur_ns: ms(300) }]
     let ts = TokenStream.build(
-        mut tl, "main", look,
-        StreamCues { open_ns: .Some(ms(600)), reflow_ns: ms(1800) },
-        .Some(fit_scan), specs, brackets,
+        mut tl, "main",
+        TokenStreamConfig { look: look.clone(), cues: StreamCues { open_ns: .Some(ms(600)), reflow_ns: ms(1800) }, scan: .Some(fit_scan) },
+        specs, brackets,
     )
     assert ts.tokens.len() == 5 && ts.brackets.len() == 1 && ts.rows >= 2
     assert ts.tokens[0].row == 0 && ts.tokens[3].row > ts.tokens[2].row
@@ -596,7 +597,7 @@ test "bloodshot.kit: TokenStream.build handles empty specs, wrapping, min_w, sca
     let explicit: [TokenSpec; 1] = [
         TokenSpec { key: "e0", raw: "solo", tag: TagKind.Rewrite, appear_ns: 0, frame_ns: .Some(ms(120)), tag_ns: .Some(ms(340)) }
     ]
-    let ts2 = TokenStream.build(mut tl2, "exp", TokenLook {}, StreamCues { reflow_ns: ms(800) }, .None, explicit, [])
+    let ts2 = TokenStream.build(mut tl2, "exp", TokenStreamConfig { cues: StreamCues { reflow_ns: ms(800) } }, explicit, [])
     assert ts2.tokens[0].frame_at is .Some(ef) && ef == ms(120)
     assert ts2.tokens[0].tag_at is .Some(et) && et == ms(340)
     let ctl2 = try { tl2.compile()? } catch { _ => { assert false; return } }

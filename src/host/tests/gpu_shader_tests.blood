@@ -24,7 +24,7 @@ test "bloodshot.gpu: Metal CAUSTIC_BAR + CAUSTIC_DROP print #FF2A2A (R, not B) 2
         let params: Vec<f32> = []
         let m: [u8] = std.buf.slice_mut<u8>(mut img, 0, n)
         let none: [LayerInst; 0] = []
-        bloodshot.shader_apply_pass(shaders, LayerPass.All, none, mut params, mut m, w.to_u32(), h.to_u32(), 2.0)?
+        bloodshot.shader_apply_pass(shaders, none, bloodshot.ShaderPassSpec { width: w.to_u32(), height: h.to_u32(), scale: 2.0 }, mut params, mut m)?
         assert params.len() == 32
 
         // The bar fill (x 20..136 px, y 20..44 px): pure #FF2A2A ink (R > 220, B < 60) and pure
@@ -87,7 +87,7 @@ priv fn sh_lit_at(a: f32) -> u64 needs { bloodshot.Host } fails { bloodshot.Erro
     let params: Vec<f32> = []
     let m: [u8] = std.buf.slice_mut<u8>(mut img, 0, n)
     let none: [LayerInst; 0] = []
-    bloodshot.shader_apply_pass(shaders, LayerPass.All, none, mut params, mut m, w.to_u32(), h.to_u32(), 2.0)?
+    bloodshot.shader_apply_pass(shaders, none, bloodshot.ShaderPassSpec { width: w.to_u32(), height: h.to_u32(), scale: 2.0 }, mut params, mut m)?
     let (r, _, _) = sh_census(img, w, TestRect { x0: 2, y0: 9, x1: 190, y1: 31 })
     r
 }
@@ -116,7 +116,7 @@ priv fn ob_stamp(inst: ShaderInst, size: TestSize, px: TestBgra)
     let params: Vec<f32> = []
     let m: [u8] = std.buf.slice_mut<u8>(mut img, 0, n)
     let none: [LayerInst; 0] = []
-    bloodshot.shader_apply_pass(shaders, LayerPass.All, none, mut params, mut m, size.w.to_u32(), size.h.to_u32(), 2.0)?
+    bloodshot.shader_apply_pass(shaders, none, bloodshot.ShaderPassSpec { width: size.w.to_u32(), height: size.h.to_u32(), scale: 2.0 }, mut params, mut m)?
     img
 }
 
@@ -493,7 +493,7 @@ test "bloodshot.gpu: Metal solid CAUSTIC_DROP is flat #DC1F3A inside an anti-ali
         let params: Vec<f32> = []
         let m: [u8] = std.buf.slice_mut<u8>(mut img, 0, n)
         let none: [LayerInst; 0] = []
-        bloodshot.shader_apply_pass(shaders, LayerPass.All, none, mut params, mut m, w.to_u32(), h.to_u32(), 2.0)?
+        bloodshot.shader_apply_pass(shaders, none, bloodshot.ShaderPassSpec { width: w.to_u32(), height: h.to_u32(), scale: 2.0 }, mut params, mut m)?
         // Every pixel is the ink, the ground, or a blend on the one-pixel outline between them.
         let ink: u64 = 0
         let ground: u64 = 0
@@ -512,5 +512,62 @@ test "bloodshot.gpu: Metal solid CAUSTIC_DROP is flat #DC1F3A inside an anti-ali
         // The drop's bowl is solid: a 60 x 60 px block round its centre has not one unlit cell.
         for y in 110..170 { for x in 70..130 { assert ly_px(img, w, x, y, 2) == 220 && ly_px(img, w, x, y, 1) == 31 } }
         assert ink > 14000 && ground > 20000 && edge > 200 && edge * 12 < ink
+    }
+}
+
+priv fn count_cherry_red_shift(img: buf<u8>, w: u64, h: u64) -> (u64, u64) {
+    let sat: u64 = 0
+    let g_gt_b: u64 = 0
+    for y in 0..h {
+        for x in 0..w {
+            let r = ly_px(img, w, x, y, 2)
+            let g = ly_px(img, w, x, y, 1)
+            let b = ly_px(img, w, x, y, 0)
+            if r > 120 && r > g + 40 && r > b + 40 {
+                sat += 1
+                if g > b { g_gt_b += 1 }
+            }
+        }
+    }
+    (sat, g_gt_b)
+}
+
+test "bloodshot.gpu: Metal OPTICAL_BEAM preserve_hue keeps cherry-red #F80525 free of orange G > B shift" {
+    if std.os.target_os() != 1u8 { return }
+    provide { bloodshot.Host } {
+        let w: u64 = 640
+        let h: u64 = 320
+        let cherry = ui.Color.srgb(0xF8u8, 0x05u8, 0x25u8, 1.0)
+        let rect = optical_beam_rect(20.0, 80.0, 280.0, 70.0)
+        let bg = TestBgra { b: 10u8, g: 10u8, r: 10u8 }
+        let def_inst = ShaderInst {
+            rect,
+            kind: ShaderKind.OpticalBeam { head: 0.5, flare_energy: FLARE_ERUPT, tint: cherry, glow: 1.0, core_pt: 1.5, needle_pt: 36.0, seed: 0.0 },
+            time_s: 0.0, alpha: 1.0,
+        }
+        let off_inst = ShaderInst {
+            rect,
+            kind: ShaderKind.OpticalBeam { head: 0.5, flare_energy: FLARE_ERUPT, tint: cherry, glow: 1.0, core_pt: 1.5, needle_pt: 36.0, seed: 0.0, preserve_hue: false },
+            time_s: 0.0, alpha: 1.0,
+        }
+        let on_inst = ShaderInst {
+            rect,
+            kind: ShaderKind.OpticalBeam { head: 0.5, flare_energy: FLARE_ERUPT, tint: cherry, glow: 1.0, core_pt: 1.5, needle_pt: 36.0, seed: 0.0, preserve_hue: true },
+            time_s: 0.0, alpha: 1.0,
+        }
+        let def_img = ob_stamp(def_inst, TestSize { w, h }, bg)?
+        let off_img = ob_stamp(off_inst, TestSize { w, h }, bg)?
+        let on_img = ob_stamp(on_inst, TestSize { w, h }, bg)?
+        // Default mode stays bit-identical to preserve_hue: false and still exhibits the warm shift.
+        for i in 0..(w * h * 4) {
+            assert std.buf.get<u8>(def_img, i) == std.buf.get<u8>(off_img, i)
+        }
+        let (def_sat, def_shift) = count_cherry_red_shift(def_img, w, h)
+        let (on_sat, on_shift) = count_cherry_red_shift(on_img, w, h)
+        assert def_sat > 1000 && def_shift > 0
+        assert on_sat > 1000 && on_shift == 0
+        // The core and impact needle remain white-hot.
+        assert ly_px(on_img, w, 240, 160, 2) > 240 && ly_px(on_img, w, 240, 160, 1) > 180 && ly_px(on_img, w, 240, 160, 0) > 180
+        assert ly_px(on_img, w, 320, 120, 2) > 240 && ly_px(on_img, w, 320, 120, 1) > 200 && ly_px(on_img, w, 320, 120, 0) > 200
     }
 }

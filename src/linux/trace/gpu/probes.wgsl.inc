@@ -60,7 +60,7 @@ fn receive(r:Ray,hit:Hit,time:f32,key:u32)->vec3f {
     if(hit.id==none) {
         var sky=cam.sky.xyz+cam.dome.xyz*pow(saturate(r.d.y),cam.dome.w);
         if(cam.envP>0.) {
-            let u=fract(.5+(atan2(r.d.x,r.d.z)-cam.env.z)/tau);
+            let u=fract(.5+(cam.env.z-atan2(r.d.x,r.d.z))/tau);
             let v=acos(clamp(r.d.y,-1.,1.))/pi;
             let q=min(cam.skySize-1u,vec2u(vec2f(u,v)*vec2f(cam.skySize)));
             sky+=cell(q.y*cam.skySize.x+q.x).xyz*cam.env.y;
@@ -81,7 +81,7 @@ fn receive(r:Ray,hit:Hit,time:f32,key:u32)->vec3f {
         l.pc=0.;
         l.coat=0.;
         let u=vec3f(random01(key+1u),random01(key+2u),cam.envP+(1.-cam.envP)*random01(key+3u));
-        value+=connect(candidate(s,l,u,true),1.-cam.envP,time,key+331u,s,l);
+        value+=connect(candidate(s,l,u,true),1.-cam.envP,time,key+331u,s,l).total;
     }
     if(cam.iteration>0u) {value+=kd*indirect(s,l,cam.iteration-1u);}
     return value;

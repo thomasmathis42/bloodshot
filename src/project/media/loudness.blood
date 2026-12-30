@@ -4,8 +4,7 @@
 /// pre-encode mix, project-wide gain/ceiling planning, and guarded WAV masters.
 namespace bloodshot
 priv const PROJ_LD_BLOCK: i64 = 19200
-@derive(Copy)
-pub struct ProjLdDec { pub neg: bool, pub coeff: i64, pub scale: u32 }
+pub struct ProjLdDec { pub neg: bool, pub digits: str, pub scale: u32 }
 pub struct ProjLdSig { pub path: str, pub sig: str }
 pub struct ProjLdArgs {
     pub start: str,
@@ -21,29 +20,68 @@ pub struct ProjLdArgs {
 priv fn proj_ld_io_err(kind: std.sys.IoKind, prog: str) -> ProjError {
     proj_failed(proj_io_errno_message(kind, prog, "cannot run ${prog}"))
 }
+priv fn loudness_error_tail(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes { return text.clone() }
+    let start = text.len() - max_bytes
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1
+    }
+    text[start..text.len()].clone()
+}
 /// Exact `loudness._meter(inputs, mix, samples)`: returns (integrated or None, peak or None).
-priv fn proj_ld_meter(inputs: [str], mix: str, samples: i64) -> (Option<f64>, Option<f64>)
-    needs { std.sys.Process } fails { ProjError } {
+priv fn proj_ld_meter(inputs: [str], mix: str, samples: i64, stage_parent: str) -> (Option<f64>, Option<f64>)
+    needs { std.sys.Fs, std.sys.Process } fails { ProjError } {
     if mix == "[silence]" { return (.None, .None) }
     let fc: Option<u64> = .None
-    for i in 0..inputs.len() {
-        if inputs[i] == "-filter_complex" {
-            fc = .Some(i)
+    let from_file = false
+    let scan: u64 = 0
+    while scan < inputs.len() {
+        if inputs[scan] == "-i" && scan + 1 < inputs.len() {
+            scan += 2
+            continue
+        }
+        if scan + 1 < inputs.len() && inputs[scan] == "-filter_complex" {
+            fc = .Some(scan)
             break
         }
+        if scan + 1 < inputs.len()
+            && (inputs[scan] == "-/filter_complex" || inputs[scan] == "-filter_complex_script") {
+            fc = .Some(scan)
+            from_file = true
+            break
+        }
+        scan += 1
     }
     let .Some(idx) = fc else { fail proj_failed("'-filter_complex' is not in list") }
+    let base_graph = if from_file {
+        try { std.sys.Fs.read_text(inputs[idx + 1])? } catch {
+            std.sys.IoError { kind, .. } => {
+                fail proj_failed(proj_io_errno_message(kind, inputs[idx + 1], "cannot read filter graph"))
+            }
+            std.Malformed { .. } => fail proj_failed("invalid UTF-8 in filter graph: ${inputs[idx + 1]}")
+        }
+    } else {
+        inputs[idx + 1].clone()
+    }
     let suffix =
         ";${mix}aformat=sample_fmts=fltp:sample_rates=${PROJ_RF_HZ}:channel_layouts=stereo,ebur128=metadata=1:framelog=quiet,aresample=${4 * PROJ_RF_HZ}:osf=dbl,astats=metadata=1:reset=0:measure_perchannel=none:measure_overall=Peak_level+Number_of_samples,ametadata=mode=print:file=-[meter]"
-    let cmd = std.sys.command("ffmpeg")
     let rest: Vec<str> = []
     proj_rf_push_strs(
         mut rest,
         ["-v", "error", "-nostdin", "-xerror", "-copyts", "-start_at_zero", "-f", "lavfi", "-i", "nullsrc=s=16x16:d=0.04"]
     )
-    for i in 0..inputs.len() { rest.push(if i == idx + 1 { "${inputs[i]}${suffix}" } else { inputs[i].clone() }) }
+    for i in 0..inputs.len() {
+        if i == idx { rest.push("-filter_complex") }
+        else if i == idx + 1 { rest.push("${base_graph}${suffix}") }
+        else { rest.push(inputs[i].clone()) }
+    }
     proj_rf_push_strs(mut rest, ["-map", "[meter]", "-f", "null", "-"])
-    cmd.args = rest
+    let (prepared, graph_dir) = spill_filter_complex_args(rest.view_of(), stage_parent)?
+    defer {
+        if graph_dir is .Some(d) { std.sys.Fs.remove_tree(d) ?? () }
+    }
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = move prepared
     cmd.stderr = std.sys.Stream.MergeStdout
     let ran = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { kind, .. } => fail proj_ld_io_err(kind, "ffmpeg") }
     let integrated_s: Option<str> = .None
@@ -66,8 +104,7 @@ priv fn proj_ld_meter(inputs: [str], mix: str, samples: i64) -> (Option<f64>, Op
         else if key == "lavfi.astats.Overall.Peak_level" { peak_s = .Some(value) }
         else if key == "lavfi.astats.Overall.Number_of_samples" { count_s = .Some(value) }
         else if !(line.starts_with("frame:") || line.starts_with("lavfi.")) {
-            let msg = stripped.clone()
-            let clipped = if msg.len() > 300 { msg[(msg.len() - 300)..msg.len()].clone() } else { msg }
+            let clipped = loudness_error_tail(stripped, 300)
             if errs.len() >= 4 {
                 errs[0] = errs[1].clone()
                 errs[1] = errs[2].clone()
@@ -114,31 +151,32 @@ priv fn proj_ld_measure(doc: PJson, media: [ProjMediaMetadata], spec: ProjLdMeas
         let last = inputs.len() - 1
         inputs[last] = "${inputs[last]};${mix}asplit[dry][bounce]"
         proj_rf_push_strs(mut inputs, ["-map", "[bounce]", "-f", "f32le", bp.clone()])
-        return proj_ld_meter(inputs.view_of(), "[dry]", samples)?
+        return proj_ld_meter(inputs.view_of(), "[dry]", samples, proj_sv_parent(bp))?
     }
-    proj_ld_meter(inputs.view_of(), mix, samples)?
+    proj_ld_meter(inputs.view_of(), mix, samples, std.sys.temp_dir())?
 }
 /// Exact `loudness._gain`: one project-wide delta in hundredths and its limit.
 priv fn proj_ld_gain(gains: [ProjLdDec], integrated: f64, peak: f64, target: f64, ceiling: f64)
     -> (Option<ProjLdDec>, Option<str>) fails { ProjError } {
-    let wanted = proj_ld_q100(proj_ld_dec_sub(proj_ld_dec_floatval(target)?, proj_ld_dec_floatval(integrated)?), 0u8)
+    let wanted = proj_ld_q100(proj_ld_dec_sub(proj_ld_dec_floatval(target)?, proj_ld_dec_floatval(integrated)?), 0u8)?
     if wanted >= -5 && wanted <= 5 { wanted = 0 }
-    let cap = proj_ld_q100(proj_ld_dec_sub(proj_ld_dec_floatval(ceiling)?, proj_ld_dec_floatval(peak)?), 1u8) - 1
-    let min_g = gains[0]
-    let max_g = gains[0]
+    let cap = proj_ld_q100(proj_ld_dec_sub(proj_ld_dec_floatval(ceiling)?, proj_ld_dec_floatval(peak)?), 1u8)? - 1
+    let min_i: u64 = 0
+    let max_i: u64 = 0
     for i in 1..gains.len() {
-        if proj_ld_dec_cmp(gains[i], min_g) < 0 { min_g = gains[i] }
-        if proj_ld_dec_cmp(gains[i], max_g) > 0 { max_g = gains[i] }
+        if proj_ld_dec_cmp(gains[i], gains[min_i]) < 0 { min_i = i }
+        if proj_ld_dec_cmp(gains[i], gains[max_i]) > 0 { max_i = i }
     }
-    let low = proj_ld_q100(proj_ld_dec_sub(proj_ld_dec_int(-120), min_g), 2u8)
-    let high = proj_ld_q100(proj_ld_dec_sub(proj_ld_dec_int(36), max_g), 1u8)
+    let low = proj_ld_q100(proj_ld_dec_sub(proj_ld_dec_int(-120), gains[min_i]), 2u8)?
+    let high = proj_ld_q100(proj_ld_dec_sub(proj_ld_dec_int(36), gains[max_i]), 1u8)?
     if cap < low { return (.None, .Some("clip_gain")) }
     let delta = wanted
     if cap < delta { delta = cap }
     if high < delta { delta = high }
     if delta < low { delta = low }
     let limit: Option<str> = if delta == wanted { .None } else if delta == cap { .Some("true_peak") } else { .Some("clip_gain") }
-    let out = ProjLdDec { neg: delta < 0, coeff: if delta < 0 { -delta } else { delta }, scale: 2 }
+    let abs_delta = if delta < 0 { -delta } else { delta }
+    let out = proj_ld_dec_norm(ProjLdDec { neg: delta < 0, digits: "${abs_delta}", scale: 2 })
     (.Some(out), limit)
 }
 priv fn proj_ld_unavailable(result: PJson, staged: bool, emit_ops: bool, status: str, reason: str) -> PJson fails { ProjError } {
@@ -164,15 +202,24 @@ priv fn proj_ld_master_file(staged: str, bounce: str, result: PJson, rate: Ratio
     let ceiling = pjson_py_num(pjson_get(result, "ceiling_dbtp") ?? PJson.Null) ?? 0.0
     let integrated_in = pjson_py_num(pjson_get(result, "integrated_lufs") ?? PJson.Null) ?? 0.0
     let true_peak_in = pjson_py_num(pjson_get(result, "true_peak_dbtp") ?? PJson.Null) ?? 0.0
-    let gain = target - integrated_in
+    let base_gain = target - integrated_in
+    let max_gain = base_gain + 60.0
+    let gain = base_gain
     let limit = ceiling - 0.03
+    let force_limit = false
+    let lo_gain: Option<f64> = .None
+    let hi_gain: Option<f64> = .None
+    let prev_gain: Option<f64> = .None
+    let prev_integ: Option<f64> = .None
     let int_opt: Option<f64> = .None
     let peak_opt: Option<f64> = .None
-    for _ in 0..5u64 {
+    // Bracketed secant/bisection search: under heavy limiting or R128 relative-gate dips,
+    // d(LUFS)/d(gain) drops well below 1, so fixed-point `gain += target - integ` stalls.
+    for _ in 0..24u64 {
         let filters: Vec<str> = []
         let gain_s = std.text.fmt_f64_fixed(gain, 8)
         filters.push("volume=${gain_s}dB:precision=double")
-        let limited = peak + gain > ceiling
+        let limited = force_limit || peak + gain > ceiling
         if limited {
             let lim = std.f64.pow(10.0, limit / 20.0)
             let lim_s = proj_py_float(lim)?
@@ -189,12 +236,11 @@ priv fn proj_ld_master_file(staged: str, bounce: str, result: PJson, rate: Ratio
         let ok = false
         if ran.status is std.sys.Exit.Code { code: 0u8 } { ok = true }
         if !ok {
-            let err = ran.stderr.clone()
-            let detail = if err.len() > 1200 { err[(err.len() - 1200)..err.len()].clone() } else { err }
+            let detail = loudness_error_tail(ran.stderr, 1200)
             fail proj_problem("master_failed", "audio", detail)
         }
         let meter_inputs: Vec<str> = ["-protocol_whitelist", "file", "-i", staged.clone(), "-filter_complex", "[1:a:0]anull[wav]"]
-        let measured = proj_ld_meter(meter_inputs.view_of(), "[wav]", length)?
+        let measured = proj_ld_meter(meter_inputs.view_of(), "[wav]", length, proj_sv_parent(staged))?
         int_opt = measured.0
         peak_opt = measured.1
         if int_opt.is_none() || peak_opt.is_none() { break }
@@ -213,8 +259,69 @@ priv fn proj_ld_master_file(staged: str, bounce: str, result: PJson, rate: Ratio
             pjson_obj_set(mut entries, "true_peak_dbtp", PJson.Float(tpk))
             return PJson.Obj(move entries)
         }
-        gain += target - integ
-        if tpk > ceiling { if limited { limit -= tpk - ceiling + 0.03 } else { gain -= tpk - ceiling + 0.001 } }
+        if tpk > ceiling {
+            if limited {
+                limit -= tpk - ceiling + 0.03
+                // FFmpeg alimiter requires linear limit >= 0.0625 (~ -24.08 dB).
+                if limit < -24.0 { break }
+                hi_gain = .None
+                if integ < target - 0.05 {
+                    lo_gain = .Some(if lo_gain is .Some(lo) { std.num.max(lo, gain) } else { gain })
+                    gain = std.num.min(gain + (target - integ), max_gain)
+                }
+            } else {
+                let trim = tpk - ceiling + 0.001
+                if integ - trim >= target - 0.05 {
+                    gain -= trim
+                } else {
+                    force_limit = true
+                    gain += target - integ
+                }
+            }
+            prev_gain = .None
+            prev_integ = .None
+            continue
+        }
+        if integ < target {
+            lo_gain = .Some(if lo_gain is .Some(lo) { std.num.max(lo, gain) } else { gain })
+        } else {
+            hi_gain = .Some(if hi_gain is .Some(hi) { std.num.min(hi, gain) } else { gain })
+        }
+        let next_gain = gain + (target - integ)
+        if lo_gain is .Some(lo) && hi_gain is .Some(hi) {
+            if hi - lo < 0.0001 { break }
+            let mid = 0.5 * (lo + hi)
+            next_gain = mid
+            if prev_gain is .Some(pg) && prev_integ is .Some(pi) {
+                let dg = gain - pg
+                let di = integ - pi
+                if std.f64.abs(dg) > 0.0001 && di / dg > 0.05 {
+                    let cand = gain + (target - integ) * (dg / di)
+                    let pad = 0.1 * (hi - lo)
+                    if cand >= lo + pad && cand <= hi - pad { next_gain = cand }
+                }
+            }
+        } else if limited && integ < target {
+            let gap = target - integ
+            let step = gap
+            if prev_gain is .Some(pg) && prev_integ is .Some(pi) {
+                let dg = gain - pg
+                if dg > 0.0001 {
+                    let slope = (integ - pi) / dg
+                    if slope > 0.05 {
+                        step = std.num.clamp(gap / slope, gap, std.num.max(gap, 12.0))
+                    } else {
+                        let grown = std.num.max(dg * 2.0, std.num.max(gap, 1.0))
+                        step = std.num.min(grown, 12.0)
+                    }
+                }
+            }
+            next_gain = std.num.min(gain + step, max_gain)
+            if next_gain <= gain + 0.000001 { break }
+        }
+        prev_gain = .Some(gain)
+        prev_integ = .Some(integ)
+        gain = next_gain
     }
     let ev_int = if int_opt is .Some(v) { PJson.Float(v) } else { PJson.Null }
     let ev_peak = if peak_opt is .Some(v) { PJson.Float(v) } else { PJson.Null }
@@ -405,14 +512,14 @@ priv fn proj_ld_loudness(doc: PJson, media: [ProjMediaMetadata], args: ProjLdArg
             "the peak ceiling requires a clip gain below -120 dB"
         )?
     }
-    let gain_d = planned.0 ?? ProjLdDec { neg: false, coeff: 0, scale: 0 }
+    let gain_d = planned.0 ?? proj_ld_dec_int(0)
     if args.emit_ops {
         let batch: Vec<PJson> = []
         let ge: Vec<PJsonEntry> = []
         pjson_obj_push(mut ge, "op", PJson.Str("guard"))
         pjson_obj_push(mut ge, "revision", PJson.Str(rev.clone()))
         batch.push(PJson.Obj(move ge))
-        if gain_d.coeff != 0 {
+        if gain_d.digits != "0" {
             for i in 0..gain_ids.len() {
                 let summed = proj_ld_dec_add(gain_vals[i], gain_d)
                 let fields: Vec<PJsonEntry> = []
@@ -545,94 +652,4 @@ priv fn proj_ld_master(path: str, doc: PJson, media: [ProjMediaMetadata], childr
     pjson_obj_push(mut entries, "master_out", PJson.Str(out.clone()))
     pjson_obj_push(mut entries, "sha256", PJson.Str(digest.clone()))
     PJson.Obj(move entries)
-}
-priv fn proj_ld_float_flag(args: [str], mut i: u64, flag: str) -> f64 fails { ProjError } {
-    let raw = proj_take_flag_val(args, mut i, flag)?
-    match proj_ld_py_float(raw) {
-        .Some(v) => v
-        .None => fail proj_problem("usage", "command", "argument ${flag}: invalid float value: '${raw}'; see bloodshot project --help")
-    }
-}
-/// Exact `bloodshot project loudness` reply: `ok: true` envelope, or raw ops with `--emit-ops`.
-priv fn proj_dispatch_loudness(args: [str]) -> str
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, Host, TextHost } fails { ProjError } {
-    let k: u64 = if args.len() > 0 && args[0] == "loudness" { 1 } else { 0 }
-    let pos: Vec<str> = []
-    let start_arg = "0"
-    let end_arg: Option<str> = .None
-    let target_f = -16.0
-    let ceiling_f = -1.0
-    let target_given = false
-    let ceiling_given = false
-    let master_out: Option<str> = .None
-    let emit_ops = false
-    let i = k
-    while i < args.len() {
-        let a = args[i]
-        if a == "--json" {
-            i += 1
-            continue
-        }
-        else if a == "--emit-ops" { emit_ops = true }
-        else if a == "--" {
-            i += 1
-            while i < args.len() {
-                pos.push(args[i].clone())
-                i += 1
-            }
-            break
-        }
-        else if a == "--from" || a.starts_with("--from=") { start_arg = proj_take_flag_val(args, mut i, "--from")? }
-        else if a == "--to" || a.starts_with("--to=") { end_arg = .Some(proj_take_flag_val(args, mut i, "--to")?) }
-        else if a == "--target" || a.starts_with("--target=") {
-            target_f = proj_ld_float_flag(args, mut i, "--target")?
-            target_given = true
-        }
-        else if a == "--ceiling" || a.starts_with("--ceiling=") {
-            ceiling_f = proj_ld_float_flag(args, mut i, "--ceiling")?
-            ceiling_given = true
-        }
-        else if a == "--master-out" || a.starts_with("--master-out=") {
-            master_out = .Some(proj_take_flag_val(args, mut i, "--master-out")?)
-        }
-        else if a.starts_with("-") && a.len() > 1 { fail proj_delegate("flag ${a}") }
-        else { pos.push(a.clone()) }
-        i += 1
-    }
-    if pos.len() == 0 {
-        fail proj_problem("usage", "command", "the following arguments are required: project; see bloodshot project --help")
-    }
-    if pos.len() > 1 {
-        let extra: Vec<str> = []
-        for j in 1..pos.len() { extra.push(pos[j].clone()) }
-        let xtra = proj_rf_join(extra.view_of(), " ")
-        fail proj_problem("usage", "command", "unrecognized arguments: ${xtra}; see bloodshot project --help")
-    }
-    let target_json = if target_given { PJson.Float(target_f) } else { PJson.Int(-16) }
-    let ceiling_json = if ceiling_given { PJson.Float(ceiling_f) } else { PJson.Int(-1) }
-    let la = ProjLdArgs {
-        start: start_arg,
-        end: end_arg,
-        target: target_f,
-        target_json: move target_json,
-        ceiling: ceiling_f,
-        ceiling_json: move ceiling_json,
-        master_out: master_out,
-        emit_ops: emit_ops
-    }
-    let path = std.sys.Fs.resolve(pos[0].clone()) ?? pos[0].clone()
-    let base = std.path.parent_in(std.path.host_flavor(), path) ?? "."
-    let doc = proj_read_json_file(path)?
-    let val = proj_validate_doc(pjson_clone(doc), base, false)?
-    let result = if la.master_out.is_some() {
-        proj_ld_master(path, doc, val.media.view_of(), val.children.view_of(), la)?
-    } else { proj_ld_loudness(doc, val.media.view_of(), la, .None)? }
-    let final_v = if emit_ops { pjson_get(result, "ops") ?? PJson.Null } else {
-        let entries: Vec<PJsonEntry> = []
-        pjson_obj_push(mut entries, "ok", PJson.Bool(true))
-        let re = pjson_obj_entries(result)
-        for j in 0..re.len() { pjson_obj_push(mut entries, re[j].key.clone(), pjson_clone(re[j].value)) }
-        PJson.Obj(move entries)
-    }
-    proj_json_encode(final_v)?
 }

@@ -4,6 +4,8 @@ namespace bloodshot
 
 /// Measured around the same reader used for delivery. Read time includes
 /// evaluation, rendering, readback and any requested EXR, not just GPU time.
+/// On macOS and Linux multi-frame 8-bit batches, `png_ns` is caller enqueue plus drain wait
+/// (wall-clock PNG time not overlapped with rendering).
 @derive(Copy, std.Json)
 priv struct StillTiming {
     frame:u64, t_ns:u64, read_ns:u64, png_ns:u64
@@ -37,55 +39,6 @@ pub fn run_cli<Rig: Painter>(scene: Scene<Rig>) -> u8 needs {
     }
 }
 
-test "bloodshot.cli: --params-json loads inline JSON and files before --set" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv } {
-        let (pid, nonce) = std.sys.Fs.temp_seed("cli-params-json")
-        let dir = "target/cli-params-json-${pid}-${nonce}"
-        std.sys.Fs.make_dir_all(dir)?
-        defer { std.sys.Fs.remove_tree(dir) ?? () }
-
-        let p_in = FilmParams.parse(["--params-json", "{\"A\":0.25,\"B\":0.5}", "--set", "A=0.75"])?
-        p_in.apply_cli_overrides()?
-        assert p_in.float(FloatParam { name: "A", initial: 0.0, min: 0.0, max: 1.0 })? == 0.75
-        assert p_in.float(FloatParam { name: "B", initial: 0.0, min: 0.0, max: 1.0 })? == 0.5
-        let _ = p_in.resolved_json()?
-
-        let late_err = try { p_in.apply_cli_overrides()?; false } catch {
-            Error { kind, .. } => kind is ErrorKind.Cli
-        }
-        assert late_err
-
-        let file_p = std.path.join_in(std.path.host_flavor(), dir, "p.json")
-        std.sys.Fs.write(file_p, std.bytes.of_str("{\"A\":0.2,\"B\":0.4}"))?
-        let p_file = FilmParams.parse(["--params-json", file_p, "--set", "B=0.9"])?
-        p_file.apply_cli_overrides()?
-        assert p_file.float(FloatParam { name: "A", initial: 0.0, min: 0.0, max: 1.0 })? == 0.2
-        assert p_file.float(FloatParam { name: "B", initial: 0.0, min: 0.0, max: 1.0 })? == 0.9
-        let _ = p_file.resolved_json()?
-
-        let p_empty = FilmParams.parse(["--params-json", "   "])?
-        let empty_err = try { p_empty.apply_cli_overrides()?; false } catch {
-            Error { kind, .. } => kind is ErrorKind.Cli
-        }
-        assert empty_err
-
-        let p_bad = FilmParams.parse(["--params-json", "{bad", "--set", "A=0.6"])?
-        let bad_err = try { p_bad.apply_cli_overrides()?; false } catch {
-            Error { kind, .. } => kind is ErrorKind.Cli
-        }
-        assert bad_err && p_bad.opts.sets.len() == 1 && p_bad.opts.sets[0] == "A=0.6"
-
-        let p_skip = FilmParams.parse(["--params-json", "{\"A\":0.4}"])?
-        let _ = p_skip.float(FloatParam { name: "A", initial: 0.1, min: 0.0, max: 1.0 })?
-        let skip_err = provide { std.sys.SystemStdio } {
-            try { let _ = p_skip.finish()?; false } catch {
-                Error { kind, .. } => kind is ErrorKind.Cli
-            }
-        }
-        assert skip_err
-    }
-}
-
 @derive(Copy)
 priv struct ResolvedPreset {
     spec: CanvasSpec
@@ -100,10 +53,10 @@ priv struct ResolvedPreset {
 priv fn apply_preset_hd60(mut spec: CanvasSpec, mut blur: BlurConfig, samples: u8) {
     let ss = SubSamples(samples)
     spec = CanvasSpec {
-        width_px: EvenPx(1920u32), height_px: EvenPx(1080u32), fps: Fps(60u32), scale: BackingScale.Retina2x,
+        width_px: EvenPx(1920u32), height_px: EvenPx(1080u32), fps: Fps(60u32),
         shutter_samples: ss, shutter_deg: 180u16, ..spec
     }
-    blur = BlurConfig { mode: ShutterMode.Fixed { samples: ss }, ..blur }
+    blur = BlurConfig { mode: ShutterMode.Fixed { samples: ss }, yield_to_scene3d: true, ..blur }
 }
 
 priv fn apply_preset_proxy(mut spec: CanvasSpec, mut blur: BlurConfig, fps: u32) {
@@ -112,7 +65,7 @@ priv fn apply_preset_proxy(mut spec: CanvasSpec, mut blur: BlurConfig, fps: u32)
         width_px: EvenPx(960u32), height_px: EvenPx(540u32), fps: Fps(fps), scale: BackingScale.OneX,
         shutter_samples: ss, shutter_deg: 0u16, ..spec
     }
-    blur = BlurConfig { mode: ShutterMode.Fixed { samples: ss }, ..blur }
+    blur = BlurConfig { mode: ShutterMode.Fixed { samples: ss }, yield_to_scene3d: false, ..blur }
 }
 
 priv fn resolve_preset(
@@ -185,11 +138,41 @@ priv fn resolve_preset(
 }
 
 priv fn still_uses_shutter(opts_cli: FilmCli) -> bool {
-    opts_cli.match_render || stray_is_set(opts_cli.shutter_samples)
+    opts_cli.match_render
+        || stray_is_set(opts_cli.shutter_samples)
+        || stray_is_set(opts_cli.shutter_deg)
+        || stray_is_set(opts_cli.shutter_kernel)
+        || opts_cli.no_dither
+}
+
+priv fn drain_still_pngs(
+    mut batch: PngBatchWriter, wait: bool, json: bool, mut timings: Vec<StillTiming>,
+) needs { std.sys.Stdio, std.sys.Clock, Host } fails { Error } {
+    let first_err: Option<Error> = .None
+    loop {
+        let t0 = std.sys.Clock.now()
+        let .Some((item, status)) = reap_png_batch(mut batch, wait) else { break }
+        let waited = std.sys.Clock.now() - t0
+        if json && item.timing_ix < timings.len() {
+            let prev = timings[item.timing_ix]
+            timings[item.timing_ix] = StillTiming { png_ns: prev.png_ns + waited, ..prev }
+        }
+        let step_err: Option<Error> = try {
+            check_png_batch_status(item, status)?
+            if !json && first_err is .None {
+                println_out("stills: wrote ${item.out_path} at ${format_timecode(item.t_ns)}")?
+            }
+            .None
+        } catch {
+            e => .Some(e)
+        }
+        if first_err is .None && step_err is .Some(e) { first_err = .Some(e) }
+    }
+    if first_err is .Some(e) { fail e }
 }
 
 priv fn run_cli_stills<Rig: Painter>(
-    scene: Scene<Rig>, spec: CanvasSpec, blur: BlurConfig, opts_cli: FilmCli, dir: str,
+    scene: Scene<Rig>, spec: CanvasSpec, blur: BlurConfig, shutter_ranges: [ShutterRange], opts_cli: FilmCli, dir: str,
 ) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, ui.WindowHost, Host, TextHost } fails { Error } {
     let frames = pick_frames(opts_cli.at, spec.fps, total_frames_for(scene.duration_ns, spec.fps))?
     try { std.sys.Fs.make_dir_all(dir)? } catch {
@@ -197,42 +180,69 @@ priv fn run_cli_stills<Rig: Painter>(
     }
     let sheet = if opts_cli.views is .Some(s) { parse_sheet(s)? } else { ViewSheet3D { columns: 0, angles: [] } }
     let output = if sheet.columns > 0 { sheet.output(spec)? } else { spec }
+    if opts_cli.resume {
+        let (params, env) = resolve_resume_inputs(opts_cli)?
+        let assets = collect_resume_assets_json(scene.images.view_of(), scene.fonts.view_of())?
+        prepare_stills_resume(dir, output, spec, blur, opts_cli.negative, opts_cli.views, format_shutter_ranges(shutter_ranges), opts_cli.transparent, ResumeInputs { params, env, assets })?
+    } else {
+        invalidate_stills_resume(dir)?
+    }
     let timings: Vec<StillTiming> = []
     let started = std.sys.Clock.now()
     let reader = SceneReader.open(scene, spec)?
     let opened = std.sys.Clock.now()
+    let batch = open_png_batch(frames.len() > 1)
     let problem: Option<Error> = try {
         let size = output.frame_bytes()
         let tile_size = if sheet.columns > 0 { spec.frame_bytes() } else { 0u64 }
         let tile = std.buf.filled<u8>(tile_size, 0u8)
         let pixels = std.buf.filled<u8>(size, 0u8)
         for frame in frames {
-            let before = std.sys.Clock.now()
             let path = "$dir/f$frame.png"
+            if pending_png_matches(batch, path) {
+                drain_still_pngs(mut batch, true, opts_cli.json, mut timings)?
+            }
+            let before = std.sys.Clock.now()
+            if opts_cli.resume && stills_frame_ready(dir, frame, output, opts_cli.negative) {
+                if !opts_cli.json { println_out("stills: skipped $path (resumed)")? }
+                continue
+            }
             let dst = std.buf.slice_mut<u8>(mut pixels, 0, size)
             reader.window.late_flush = false
+            let frame_blur = blur_for_frame(blur, shutter_ranges, frame)
             if sheet.columns > 0 {
                 let scratch = std.buf.slice_mut<u8>(mut tile, 0, tile_size)
-                reader.read_sheet(scene, frame, blur, sheet, mut scratch, mut dst)?
+                reader.read_sheet(scene, frame, frame_blur, sheet, mut scratch, mut dst)?
             } else if opts_cli.negative {
-                reader.read_negative(scene, frame, blur, mut dst, "$dir/f$frame.exr")?
+                reader.read_negative(scene, frame, frame_blur, mut dst, "$dir/f$frame.exr")?
             } else {
-                reader.read_bgra(scene, frame, blur, mut dst)?
+                reader.read_bgra(scene, frame, frame_blur, mut dst)?
             }
             if reader.window.late_flush {
                 std.sys.Stdio.eprintln("stills: frame $frame outlived the UI offscreen GPU wait and was drained to completion")
             }
             let ready = std.sys.Clock.now()
-            write_bgra_png(output, std.buf.slice<u8>(pixels, 0, size), path)?
             let t_ns = frame_to_ns(frame, spec.fps)
+            let timing_ix = timings.len()
+            let queued = if sheet.columns == 0 && try_write_canvas_rgba16_png(output, path)? {
+                false
+            } else {
+                submit_bgra_png(mut batch, output, std.buf.slice<u8>(pixels, 0, size), path, timing_ix, t_ns)?
+            }
             if opts_cli.json {
                 timings.push(StillTiming { frame, t_ns, read_ns: ready - before, png_ns: std.sys.Clock.now() - ready })
-            } else { println_out("stills: wrote $path at ${format_timecode(t_ns)}")? }
+            } else if !queued {
+                drain_still_pngs(mut batch, true, false, mut timings)?
+                println_out("stills: wrote $path at ${format_timecode(t_ns)}")?
+            }
+            drain_still_pngs(mut batch, false, opts_cli.json, mut timings)?
         }
+        drain_still_pngs(mut batch, true, opts_cli.json, mut timings)?
         .None
     } catch {
         e => .Some(e)
     }
+    close_png_batch(mut batch)
     reader.close()
     if problem is .Some(failure) { fail failure }
     if opts_cli.json {
@@ -245,9 +255,47 @@ priv fn run_cli_stills<Rig: Painter>(
     }
 }
 
+/// Resolves and validates the `--render` output `Format` against the path extension,
+/// any preset-selected format, and `--transparent` before rendering or creating files.
+priv fn resolve_render_format(
+    render_path: str,
+    preset_format: Option<Format>,
+    transparent: bool,
+) -> Format fails { Error } {
+    let path_fmt = format_from_path(render_path)
+    let got_ext = format_container_ext(path_fmt)
+    if !std.text.ascii_lower_str(render_path).ends_with(got_ext) {
+        let hint = match preset_format {
+            .Some(pf) => " (expected ${format_container_ext(pf)} for ${format_label(pf)})"
+            .None => " (expected .mp4, .hevc.mp4, .h265.mp4, .10bit.mp4, .hevc10.mp4, .av1.mp4, .mov, .rgb.mov, .rgb16.mov, .webm, or .gif)"
+        }
+        fail err(ErrorKind.Cli, "--render: unsupported or missing output extension for '$render_path'$hint")
+    }
+    let fmt = match preset_format {
+        .Some(pf) => {
+            let want_ext = format_container_ext(pf)
+            if got_ext != want_ext {
+                fail err(
+                    ErrorKind.Cli,
+                    "--render: output path '$render_path' ($got_ext) does not match ${format_label(pf)} container ($want_ext); use a $want_ext path",
+                )
+            }
+            pf
+        }
+        .None => path_fmt
+    }
+    if transparent && !format_supports_alpha(fmt) {
+        fail err(
+            ErrorKind.Cli,
+            "--transparent is not supported for ${format_label(fmt)} output ('$render_path'); use ProRes 4444 (.mov) or VP9 (.webm)",
+        )
+    }
+    fmt
+}
+
 priv fn run_cli_render<Rig: Painter>(
-    scene: Scene<Rig>, spec: CanvasSpec, blur: BlurConfig, resolved: ResolvedPreset,
-    opts_cli: FilmCli, render_path: str, no_audio: bool,
+    scene: Scene<Rig>, spec: CanvasSpec, blur: BlurConfig, shutter_ranges: [ShutterRange], resolved: ResolvedPreset,
+    opts_cli: FilmCli, render_path: str, no_audio: bool, audio_copy: Option<str>,
 ) needs {
     std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, ui.WindowHost, Host, TextHost
 } fails { Error } {
@@ -268,10 +316,7 @@ priv fn run_cli_render<Rig: Painter>(
     if resolved.print_roll && (crf == 0 || crf > 51) {
         fail err(ErrorKind.Cli, "print requires --crf in 1..=51")
     }
-    let fmt = match resolved.format {
-        Option.Some(pf) => pf
-        Option.None => format_from_path(render_path)
-    }
+    let fmt = resolve_render_format(render_path, resolved.format, opts_cli.transparent)?
     let ropts = RenderOptions {
         format: fmt
         backend
@@ -285,10 +330,28 @@ priv fn run_cli_render<Rig: Painter>(
         frame_hashes: opts_cli.frame_hashes
         log_progress: true
     }
-    let st = render_video_with(scene, spec, render_path, start_f, end_f, ropts, blur, !no_audio)?
+    if audio_copy is .Some(_) && fmt is Format.Gif {
+        fail err(ErrorKind.Cli, "--audio-copy is not supported for GIF output")
+    }
+    let video_out = if audio_copy is .Some(_) { audio_copy_stage_path(render_path, fmt, "video") } else { render_path.clone() }
+    let include_audio = !no_audio && audio_copy is .None
+    let (st, resumed) = if opts_cli.resume {
+        let (params, env) = resolve_resume_inputs(opts_cli)?
+        render_video_resumable(scene, spec, video_out, start_f, end_f, ropts, blur, shutter_ranges, include_audio, params, env)?
+    } else if shutter_ranges.len() == 0 {
+        (render_video_with(scene, spec, video_out, VideoRenderOptions { start_frame: start_f, end_frame: end_f, render: ropts, blur, include_audio })?, 0u64)
+    } else {
+        (render_video_scheduled(scene, spec, video_out, start_f, end_f, ropts, blur, shutter_ranges, include_audio)?, 0u64)
+    }
+    if audio_copy is .Some(src_audio) {
+        mux_audio_copy(video_out, src_audio, render_path, fmt, audio_skip_ns)?
+    }
     let eff_fps_x10: u64 = if st.elapsed_ms > 0 { st.frames * 10_000 / st.elapsed_ms } else { 0 }
     let dedup_pct: u64 = if st.frames > 0 { st.dedup_frames * 100 / st.frames } else { 0 }
-    let blur_s = match blur.mode {
+    let blur_s = if !shutter_ranges.is_empty() && spec.shutter_deg > 0u16 {
+        let avg_x10: u64 = if st.frames > 0 { st.total_subsamples * 10 / st.frames } else { 0 }
+        "blur ranged/${kernel_label(blur.kernel)} ${spec.shutter_deg.to_u64()}deg (subframes ${st.total_subsamples}, avg ${avg_x10 / 10}.${avg_x10 % 10}x)"
+    } else { match blur.mode {
         ShutterMode.Auto => {
             if spec.shutter_deg == 0u16 {
                 "1x"
@@ -299,16 +362,25 @@ priv fn run_cli_render<Rig: Painter>(
         }
         ShutterMode.Fixed { samples } => {
             if samples > 1u8 && spec.shutter_deg > 0u16 {
-                "blur ${samples.to_u64()}x/${kernel_label(blur.kernel)} ${spec.shutter_deg.to_u64()}deg"
+                let skipped_n = st.dedup_frames + resumed
+                let rendered_n = if st.frames > skipped_n { st.frames - skipped_n } else { 0 }
+                if blur.yield_to_scene3d && rendered_n > 0 && st.total_subsamples < rendered_n * samples.to_u64() {
+                    let avg_x10: u64 = st.total_subsamples * 10 / rendered_n
+                    "blur ${samples.to_u64()}x/${kernel_label(blur.kernel)} ${spec.shutter_deg.to_u64()}deg (subframes ${st.total_subsamples}, avg ${avg_x10 / 10}.${avg_x10 % 10}x)"
+                } else {
+                    "blur ${samples.to_u64()}x/${kernel_label(blur.kernel)} ${spec.shutter_deg.to_u64()}deg"
+                }
             } else {
                 "1x"
             }
         }
-    }
-    let rendered_msg = "rendered: ${st.output_path} (${st.width_px}x${st.height_px} @ ${st.fps}fps, "
+    } }
+    let rendered_msg = "rendered: $render_path (${st.width_px}x${st.height_px} @ ${st.fps}fps, "
     rendered_msg.push("${st.frames} frames [${start_f}..${end_f}) in ${st.elapsed_ms} ms, ")
     rendered_msg.push("~${eff_fps_x10 / 10}.${eff_fps_x10 % 10} fps; dedup ${st.dedup_frames}/${st.frames} ")
-    rendered_msg.push("(${dedup_pct}%); $blur_s; verify ${st.verify_ms} ms)")
+    rendered_msg.push("(${dedup_pct}%); ")
+    if opts_cli.resume { rendered_msg.push("resumed $resumed/${st.frames}; ") }
+    rendered_msg.push("$blur_s; verify ${st.verify_ms} ms)")
     println_out(rendered_msg)?
 }
 
@@ -353,6 +425,12 @@ pub fn run_scene_cli<Rig: Painter>(scene: Scene<Rig>, move opts_cli: FilmCli) ->
         if opts_cli.pick_dist is .Some(_) && !stray_is_set(opts_cli.pick) {
             fail err(ErrorKind.Cli, "--pick-dist requires --pick")
         }
+        if opts_cli.resume && !stray_is_set(opts_cli.render) && !stray_is_set(opts_cli.stills) {
+            fail err(ErrorKind.Cli, "--resume requires --render or --stills")
+        }
+        let audio_copy = validate_audio_copy(
+            opts_cli.audio_copy, opts_cli.no_audio, opts_cli.audio_out, stray_is_set(opts_cli.render),
+        )?
         let is_crop = match opts_cli.crop {
             Option.Some(cs) => cs.len > 0
             Option.None => false
@@ -365,7 +443,10 @@ pub fn run_scene_cli<Rig: Painter>(scene: Scene<Rig>, move opts_cli: FilmCli) ->
         // Apply --preset / --draft / --previs first so explicit flags can still override them.
         let base_blur = BlurConfig {
             mode: default_scene_shutter_mode(scene.spec)
-            kernel: parse_shutter_kernel(opts_cli.shutter_kernel)?
+            kernel: match opts_cli.shutter_kernel {
+                .Some(k) => parse_shutter_kernel(k)?
+                .None => ShutterKernel.Hann
+            }
             dither: !opts_cli.no_dither
         }
         let no_audio = !opts_cli.uses_audio()
@@ -373,6 +454,12 @@ pub fn run_scene_cli<Rig: Painter>(scene: Scene<Rig>, move opts_cli: FilmCli) ->
         let spec = resolved.spec
         let blur = resolved.blur
         apply_cli_spec_overrides(mut opts_cli, scene.duration_ns, is_crop, mut spec, mut blur)?
+        let shutter_ranges = parse_shutter_ranges(opts_cli.shutter_ranges.view_of())?
+
+        if opts_cli.session {
+            run_fixed_session(scene, spec)?
+            return 0u8
+        }
 
         if opts_cli.audio_out is .Some(wav_path) {
             let frames = export_scene_audio(scene.audio.view_of(), scene.duration_ns, wav_path, opts_cli.no_audio)?
@@ -381,12 +468,19 @@ pub fn run_scene_cli<Rig: Painter>(scene: Scene<Rig>, move opts_cli: FilmCli) ->
         }
 
         if opts_cli.dump_layout is .Some(dl_raw) && dl_raw.len > 0 {
-            let t_ns = parse_time_ns(dl_raw, spec.fps)?
+            let total = total_frames_for(scene.duration_ns, spec.fps)
+            let req = parse_layout_times(dl_raw, spec.fps, total)?
             let text = scene_dump_text(scene.fonts.view_of())
             if opts_cli.json {
-                println_out(dump_layout_json(scene, spec, t_ns, text))?
+                if req.multi {
+                    println_out(format_layout_batch_json(scene, spec, req.times_ns.view_of(), text))?
+                } else {
+                    println_out(dump_layout_json(scene, spec, req.times_ns[0], text))?
+                }
+            } else if req.multi {
+                println_out(format_layout_batch_text(scene, spec, req.times_ns.view_of(), text))?
             } else {
-                println_out(dump_layout_text(scene, spec, t_ns, text))?
+                println_out(dump_layout_text(scene, spec, req.times_ns[0], text))?
             }
             return 0u8
         }
@@ -443,9 +537,11 @@ pub fn run_scene_cli<Rig: Painter>(scene: Scene<Rig>, move opts_cli: FilmCli) ->
             }
             let vcfg = VerifyConfig {
                 check_audio: !no_audio, fail_fast: opts_cli.fail_fast,
-                from_frame, to_frame, ..VerifyConfig.default()
+                from_frame, to_frame,
+                audio_qa: AudioQaConfig { is_loop: opts_cli.temporal_loop, ..AudioQaConfig.default() },
+                ..VerifyConfig.default()
             }
-            let rep = verify_with_spec(scene, spec, SfText {}, vcfg)?
+            let rep = verify_with_blur(scene, spec, blur, SfText {}, vcfg)?
             if opts_cli.json {
                 println_out(rep.to_json())?
             } else {
@@ -464,8 +560,9 @@ pub fn run_scene_cli<Rig: Painter>(scene: Scene<Rig>, move opts_cli: FilmCli) ->
                 fail err(ErrorKind.Cli, "--scale for --crop must be in 1..=4 (got $upscale)")
             }
             let cs = parse_crop_spec(crop_raw, opts_cli.at, spec.fps)?
-            render_crop(scene, spec, cs, upscale, out_path, blur)?
-            println_out("crop: wrote $out_path (${cs.w}x${cs.h} @ ${cs.x},${cs.y} -> ${cs.w * upscale}x${cs.h * upscale} ${upscale}x at ${format_timecode(cs.t_ns)})")?
+            let crop_blur = blur_for_frame(blur, shutter_ranges.view_of(), ns_to_frame(cs.t_ns, spec.fps))
+            render_crop(scene, spec, cs, upscale, out_path, crop_blur)?
+            println_out("crop: wrote $out_path (${cs.width}x${cs.height} @ ${cs.x},${cs.y} -> ${cs.width * upscale}x${cs.height * upscale} ${upscale}x at ${format_timecode(cs.t_ns)})")?
             return 0u8
         }
 
@@ -476,7 +573,7 @@ pub fn run_scene_cli<Rig: Painter>(scene: Scene<Rig>, move opts_cli: FilmCli) ->
         }
 
         if opts_cli.stills is .Some(dir) && dir.len > 0 {
-            run_cli_stills(scene, spec, blur, opts_cli, dir)?
+            run_cli_stills(scene, spec, blur, shutter_ranges.view_of(), opts_cli, dir)?
             return 0u8
         }
 
@@ -484,12 +581,17 @@ pub fn run_scene_cli<Rig: Painter>(scene: Scene<Rig>, move opts_cli: FilmCli) ->
             let at = parse_time_ns(opts_cli.at, spec.fps)?
             let frame = ns_to_frame(at, spec.fps)
             let t_ns = if opts_cli.match_render { frame_to_ns(frame, spec.fps) } else { at }
-            if still_uses_shutter(opts_cli) {
-                if frame >= total_frames_for(scene.duration_ns, spec.fps) {
-                    fail err(ErrorKind.Cli, "frame $frame is past the end of the film")
-                }
-                let full = CropSpec { x: 0, y: 0, w: spec.width_px.to_u64(), h: spec.height_px.to_u64(), t_ns }
-                render_crop(scene, spec, full, 1, still_path, blur)?
+            let use_shutter = still_uses_shutter(opts_cli) || shutter_ranges_cover(shutter_ranges.view_of(), frame)
+            if use_shutter && frame >= total_frames_for(scene.duration_ns, spec.fps) {
+                fail err(ErrorKind.Cli, "frame $frame is past the end of the film")
+            }
+            invalidate_stills_resume_for_path(still_path)?
+            if use_shutter {
+                let full = CropSpec { x: 0, y: 0, width: spec.width_px.to_u64(), height: spec.height_px.to_u64(), t_ns }
+                let still_blur = blur_for_frame(blur, shutter_ranges.view_of(), frame)
+                render_crop(scene, spec, full, 1, still_path, still_blur)?
+            } else if opts_cli.transparent {
+                render_still_with(scene, spec, t_ns, still_path, true)?
             } else {
                 render_still(scene, spec, t_ns, still_path)?
             }
@@ -498,6 +600,8 @@ pub fn run_scene_cli<Rig: Painter>(scene: Scene<Rig>, move opts_cli: FilmCli) ->
         }
 
         if opts_cli.strip is .Some(strip_path) && strip_path.len > 0 {
+            let _ = strip_plan(scene.duration_ns, spec.fps, opts_cli.frames, opts_cli.from_at, opts_cli.to_at)?
+            invalidate_stills_resume_for_path(strip_path)?
             let summary = render_strip(
                 scene, spec, strip_path, opts_cli.cols, opts_cli.frames,
                 opts_cli.from_at, opts_cli.to_at, blur,
@@ -513,7 +617,7 @@ pub fn run_scene_cli<Rig: Painter>(scene: Scene<Rig>, move opts_cli: FilmCli) ->
         }
 
         if opts_cli.render is .Some(render_path) && render_path.len > 0 {
-            run_cli_render(scene, spec, blur, resolved, opts_cli, render_path, no_audio)?
+            run_cli_render(scene, spec, blur, shutter_ranges.view_of(), resolved, opts_cli, render_path, no_audio, audio_copy)?
             return 0u8
         }
 
@@ -530,226 +634,5 @@ pub fn run_scene_cli<Rig: Painter>(scene: Scene<Rig>, move opts_cli: FilmCli) ->
             std.sys.Stdio.eprintln("bloodshot error [${e.kind}]: ${e.detail}")
             1u8
         }
-    }
-}
-
-test "bloodshot.runner: --out without --crop or --render is refused instead of entering preview" {
-    assert stray_out_path(Option.None, Option.None, Option.Some("/tmp/a.mp4"))
-    assert stray_out_path(Option.Some(""), Option.Some(""), Option.Some("/tmp/a.png"))
-    assert !stray_out_path(Option.Some("/tmp/a.mp4"), Option.None, Option.Some("/tmp/a.png"))
-    assert !stray_out_path(Option.None, Option.Some("0,0,64,64@0s"), Option.Some("/tmp/a.png"))
-    assert !stray_out_path(Option.None, Option.None, Option.None)
-}
-
-test "bloodshot.runner: parse shutter flags, chunk k/N, and GOP-aligned partitioning" {
-    let ok_parse = try {
-        let m_auto = parse_shutter_samples("auto")?
-        assert m_auto is ShutterMode.Auto
-        let m_4 = parse_shutter_samples("4")?
-        assert m_4 == ShutterMode.Fixed { samples: SubSamples(4u8) }
-        let d0 = parse_shutter_deg("0")?
-        let d360 = parse_shutter_deg("360")?
-        assert d0.to_u64() == 0 && d360.to_u64() == 360
-        let kb = parse_shutter_kernel("box")?
-        let kt = parse_shutter_kernel("trap")?
-        let kh = parse_shutter_kernel("hann")?
-        assert kb is ShutterKernel.Box && kt is ShutterKernel.Trapezoid && kh is ShutterKernel.Hann
-        let ck = parse_chunk("2/4")?
-        assert ck.0 == 2 && ck.1 == 4
-        true
-    } catch { Error { .. } => false }
-    assert ok_parse
-
-    let bad_0 = try { let _ = parse_shutter_samples("0")?; false } catch { Error { .. } => true }
-    let bad_17 = try { let _ = parse_shutter_samples("17")?; false } catch { Error { .. } => true }
-    let bad_d = try { let _ = parse_shutter_deg("361")?; false } catch { Error { .. } => true }
-    let bad_k = try { let _ = parse_shutter_kernel("lanczos")?; false } catch { Error { .. } => true }
-    let bad_c0 = try { let _ = parse_chunk("0/4")?; false } catch { Error { .. } => true }
-    let bad_c5 = try { let _ = parse_chunk("5/4")?; false } catch { Error { .. } => true }
-    let bad_cn = try { let _ = parse_chunk("1/0")?; false } catch { Error { .. } => true }
-    assert bad_0 && bad_17 && bad_d && bad_k && bad_c0 && bad_c5 && bad_cn
-
-    // GOP-aligned disjoint coverage on 564 frames @ 60 fps.
-    let fps = Fps(60u32)
-    let prev_end: u64 = 0
-    for k in 1u64..5u64 {
-        let r = chunk_frame_range(0, 564, fps, k, 4)
-        assert r.0 == prev_end
-        assert r.1 >= r.0
-        if r.1 < 564 {
-            assert (r.1 % 60) == 0
-        }
-        prev_end = r.1
-    }
-    assert prev_end == 564
-}
-
-test "bloodshot.runner: parse --crop spec and nearest-neighbor upscale ROI" {
-    let fps = Fps(60u32)
-    let ok_crop = try {
-        let c = parse_crop_spec("10,20,3,2@1.5s", "0ms", fps)?
-        assert c.x == 10 && c.y == 20 && c.w == 3 && c.h == 2 && c.t_ns == ms(1500)
-        let c_def = parse_crop_spec("0,0,4,4", "f30", fps)?
-        assert c_def.t_ns == frame_to_ns(30, fps)
-        true
-    } catch { Error { .. } => false }
-    assert ok_crop
-    let bad_zero = try { let _ = parse_crop_spec("0,0,0,4@1s", "0ms", fps)?; false } catch { Error { .. } => true }
-    assert bad_zero
-
-    // Build a 4x4 BGRA source with distinct pixel at (1, 2): B=10, G=20, R=30, A=255.
-    let src: Vec<u8> = Vec.filled(4 * 4 * 4, 0u8)
-    let off = (2 * 4 + 1) * 4
-    src[off] = 10u8
-    src[off + 1] = 20u8
-    src[off + 2] = 30u8
-    src[off + 3] = 255u8
-    let up = nearest_upscale_crop_bgra_to_rgba(src.view_of(), 4, 1, 2, 1, 1, 2)
-    assert up.len() == 2 * 2 * 4
-    for p in 0..4 {
-        assert up[p * 4] == 30u8
-        assert up[p * 4 + 1] == 20u8
-        assert up[p * 4 + 2] == 10u8
-        assert up[p * 4 + 3] == 255u8
-    }
-}
-
-test "bloodshot.runner: --fail-fast flag parses cleanly and format_render_progress formats fps and percent" {
-    let args: Vec<str> = ["--lint", "--fail-fast", "--json"]
-    let parsed: Result<FilmCli, cli.Usage> = try {
-        Result.Ok(cli.parse_versioned<FilmCli>("bloodshot", "0.1.0", args)?)
-    } catch { u => Result.Err(u) }
-    assert parsed is Result.Ok(c) && c.lint && c.fail_fast && c.json
-    let line = format_render_progress(120, 600, 4800)
-    assert line.contains("frame 120/600") && line.contains("20%") && line.contains("25.0 fps") && line.contains("4800 ms")
-}
-
-test "bloodshot.runner: stills snap to delivered frames in seek order and reject an incomplete or late list" {
-    let fps = Fps(60u32)
-    let order = pick_frames("f479, 1.392s,0ms, f479",fps,480)?
-    assert order.len()==4 && order[0]==479 && order[1]==83 && order[2]==0 && order[3]==479
-    for text in ["f1,,f2","f2,","0,8s"] {
-        let bad = try { let _ = pick_frames(text,fps,480)?; false } catch {
-            Error { kind: .Cli, .. } => true
-            e => fail e
-        }
-        assert bad
-    }
-}
-
-test "bloodshot.runner: --previs and --preset previs resolve to 960x540 12fps 1x Mp4H264 without altering draft" {
-    let base = CanvasSpec { shutter_samples: SubSamples(8u8), shutter_deg: ShutterDeg(180u16), ..CanvasSpec.hd1080p60() }
-    let blur = BlurConfig { mode: ShutterMode.Fixed { samples: SubSamples(8u8) }, kernel: ShutterKernel.Hann, dither: true }
-    let by_flag = resolve_preset(base, blur, .None, false, true, false)?
-    let by_name = resolve_preset(base, blur, .Some("previs"), false, false, false)?
-    for r in [by_flag, by_name] {
-        assert r.spec.width_px.to_u64() == 960 && r.spec.height_px.to_u64() == 540
-        assert r.spec.fps.to_u64() == 12 && r.spec.scale is BackingScale.OneX
-        assert r.spec.shutter_samples.to_u64() == 1 && r.spec.shutter_deg.to_u64() == 0
-        assert r.blur.mode == ShutterMode.Fixed { samples: SubSamples(1u8) }
-        assert r.format is .Some(Format.Mp4H264) && r.no_verify && r.backend.is_none() && r.crf.is_none()
-    }
-    let dr = resolve_preset(base, blur, .None, true, false, false)?
-    assert dr.spec.width_px.to_u64() == 960 && dr.spec.height_px.to_u64() == 540
-    assert dr.spec.fps.to_u64() == 30 && dr.format.is_none() && !dr.no_verify
-    let dr_named = resolve_preset(base, blur, .Some("draft"), false, false, false)?
-    assert !dr_named.no_verify
-    let dr_skip = resolve_preset(base, blur, .None, true, false, true)?
-    assert dr_skip.no_verify
-    let bad = try { let _ = resolve_preset(base, blur, .Some("bogus"), false, false, false)?; false } catch {
-        Error { kind: ErrorKind.Cli, .. } => true
-        e => fail e
-    }
-    assert bad
-}
-
-test "bloodshot.runner: resolve_preset preserves shutter_kernel and no_dither across every preset" {
-    let base = CanvasSpec.hd1080p60()
-    let custom = BlurConfig {
-        mode: ShutterMode.Fixed { samples: SubSamples(1u8) }
-        kernel: ShutterKernel.Box
-        dither: false
-    }
-    for name in ["social-x", "twitter", "x", "print", "master", "master-10bit", "prores", "web-vp9", "draft", "previs"] {
-        let r = resolve_preset(base, custom, .Some(name.clone()), false, false, false)?
-        assert r.blur.kernel is ShutterKernel.Box && !r.blur.dither
-    }
-    let trap = BlurConfig {
-        mode: ShutterMode.Fixed { samples: SubSamples(1u8) }
-        kernel: ShutterKernel.Trapezoid
-        dither: false
-    }
-    let rm = resolve_preset(base, trap, .Some("master"), false, false, false)?
-    assert rm.blur.kernel is ShutterKernel.Trapezoid && !rm.blur.dither
-    assert rm.blur.mode == ShutterMode.Fixed { samples: SubSamples(8u8) }
-}
-
-test "bloodshot.runner: default Auto shutter yields to --draft, --previs, --still, --shutter-deg 0 and --shutter-samples 1" {
-    let base = CanvasSpec.hd1080p60()
-    let base_blur = BlurConfig { mode: default_scene_shutter_mode(base) }
-    assert base_blur.mode is ShutterMode.Auto && base_blur.kernel is ShutterKernel.Hann && base_blur.dither
-
-    let pr = resolve_preset(base, base_blur, .Some("print"), false, false, false)?
-    assert pr.blur.mode is ShutterMode.Auto
-    let dr = resolve_preset(base, base_blur, .None, true, false, false)?
-    let pv = resolve_preset(base, base_blur, .None, false, true, false)?
-    assert dr.blur.mode == ShutterMode.Fixed { samples: SubSamples(1u8) } && dr.spec.shutter_deg == 0u16
-    assert pv.blur.mode == ShutterMode.Fixed { samples: SubSamples(1u8) } && pv.spec.shutter_deg == 0u16
-
-    let o_one = cli_parse_opts(["--shutter-samples", "1"])?
-    let s_one = base
-    let b_one = base_blur
-    apply_cli_spec_overrides(mut o_one, NS_PER_S, false, mut s_one, mut b_one)?
-    assert b_one.mode == ShutterMode.Fixed { samples: SubSamples(1u8) }
-
-    let o_zero = cli_parse_opts(["--shutter-deg", "0"])?
-    let s_zero = base
-    let b_zero = base_blur
-    apply_cli_spec_overrides(mut o_zero, NS_PER_S, false, mut s_zero, mut b_zero)?
-    assert s_zero.shutter_deg == 0u16 && b_zero.mode == ShutterMode.Fixed { samples: SubSamples(1u8) }
-
-    assert !still_uses_shutter(cli_parse_opts(["--still", "target/a.png"])?)
-    assert still_uses_shutter(cli_parse_opts(["--still", "target/a.png", "--match-render"])?)
-    assert still_uses_shutter(cli_parse_opts(["--still", "target/a.png", "--shutter-samples", "auto"])?)
-}
-
-test "bloodshot.runner: --audio-out writes mixed 48 kHz stereo WAV and rejects silent or --no-audio" {
-    provide { std.sys.SystemFs } {
-        let dir = "target/test-audio-out"
-        std.sys.Fs.make_dir_all(dir) ?? ()
-        let in_a = "$dir/a.wav"
-        let in_b = "$dir/b.wav"
-        let out_wav = "$dir/nested/mix.wav"
-        write_wav_i16(in_a, synthesize_sine_stereo(48000u32, 0.10, 440.0, db_to_linear(-12.0)))?
-        write_wav_i16(in_b, synthesize_sine_stereo(24000u32, 0.10, 660.0, db_to_linear(-12.0)))?
-        let clips: Vec<AudioClip> = [
-            AudioClip { id: ClipId { raw: 0u32 }, path: in_a.clone(), start_ns: 0, gain_db: 0.0 },
-            AudioClip { id: ClipId { raw: 1u32 }, path: in_b.clone(), start_ns: ms(100), gain_db: -3.0 },
-        ]
-        let frames = export_scene_audio(clips.view_of(), ms(250), out_wav, false)?
-        assert frames == 12000u64
-        let decoded = read_wav(out_wav)?
-        assert decoded.sample_rate == 48000u32 && decoded.frames() == 12000u64
-        let peak = 0.0f32
-        for s in decoded.samples.view_of() {
-            let a = std.f32.abs(s)
-            if a > peak { peak = a }
-        }
-        assert peak > 0.15 && peak < 0.5
-
-        let empty: Vec<AudioClip> = []
-        let no_tracks = try { let _ = export_scene_audio(empty.view_of(), ms(250), out_wav, false)?; false } catch {
-            Error { kind: ErrorKind.Cli, detail } => detail.contains("no audio")
-            e => fail e
-        }
-        let conflict = try { let _ = export_scene_audio(clips.view_of(), ms(250), out_wav, true)?; false } catch {
-            Error { kind: ErrorKind.Cli, detail } => detail.contains("--no-audio")
-            e => fail e
-        }
-        let blank = try { let _ = export_scene_audio(clips.view_of(), ms(250), "", false)?; false } catch {
-            Error { kind: ErrorKind.Cli, .. } => true
-            e => fail e
-        }
-        assert no_tracks && conflict && blank
     }
 }

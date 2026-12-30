@@ -366,6 +366,37 @@ priv struct PerfGodotDriftSpec {
     feet: u64
     frames: u64
 }
+/// Sort and merge adjacent or overlapping half-open `[start, stop)` spans so split
+/// continuous contacts share one drift anchor at the merged interval's start frame.
+priv fn coalesce_godot_spans(spans: [PerfGodotSpan]) -> Vec<PerfGodotSpan> {
+    let sorted: Vec<PerfGodotSpan> = Vec.with_capacity(spans.len())
+    for s in spans {
+        if s.stop > s.start { sorted.push(s) }
+    }
+    if sorted.len() <= 1 { return sorted }
+    for i in 1..sorted.len() {
+        let cur = sorted[i]
+        let j = i
+        while j > 0 && (sorted[j - 1].start > cur.start ||
+            (sorted[j - 1].start == cur.start && sorted[j - 1].stop > cur.stop)) {
+            sorted[j] = sorted[j - 1]
+            j -= 1
+        }
+        sorted[j] = cur
+    }
+    let merged: Vec<PerfGodotSpan> = Vec.with_capacity(sorted.len())
+    for s in sorted.view_of() {
+        if merged.len() > 0 && s.start <= merged[merged.len() - 1].stop {
+            let last = merged.len() - 1
+            if s.stop > merged[last].stop {
+                merged[last] = PerfGodotSpan { start: merged[last].start, stop: s.stop }
+            }
+        } else {
+            merged.push(s)
+        }
+    }
+    merged
+}
 priv fn perf_godot_side_drift(
     positions: [f64], spans: [PerfGodotSpan], pads: [PerfGodotPad], mask: [bool], spec: PerfGodotDriftSpec,
 ) -> Option<f64> {
@@ -374,20 +405,29 @@ priv fn perf_godot_side_drift(
     let worst: f64 = 0.0
     let feet0 = spec.feet
     let feet1 = spec.feet + 1
-    for s in spans {
-        let base0 = perf_godot_pos(positions, stride, s.start, feet0); let base1 = perf_godot_pos(positions, stride, s.start, feet1)
+    let pad_spans: Vec<PerfGodotSpan> = Vec.with_capacity(pads.len())
+    for pad in pads {
+        if pad.start < 0 || pad.start >= pad.stop || pad.stop > n.to_i64() { return .None }
+        let lo = pad.start.to_u64()
+        let hi = pad.stop.to_u64()
+        for f in lo..hi { if mask[f] { return .None } }
+        pad_spans.push(PerfGodotSpan { start: lo, stop: hi })
+    }
+    let merged_spans = coalesce_godot_spans(spans)
+    for s in merged_spans.view_of() {
+        let base0 = perf_godot_pos(positions, stride, s.start, feet0)
+        let base1 = perf_godot_pos(positions, stride, s.start, feet1)
         for f in s.start..s.stop {
-            let v0 = perf_godot_pos(positions, stride, f, feet0); let v1 = perf_godot_pos(positions, stride, f, feet1)
+            let v0 = perf_godot_pos(positions, stride, f, feet0)
+            let v1 = perf_godot_pos(positions, stride, f, feet1)
             worst = std.f64.max(worst, pv3_norm(pv3_sub(v0, base0)))
             worst = std.f64.max(worst, pv3_norm(pv3_sub(v1, base1)))
         }
     }
-    for pad in pads {
-        if pad.start < 0 || pad.start >= pad.stop || pad.stop > n.to_i64() { return .None }
-        let lo = pad.start.to_u64(); let hi = pad.stop.to_u64()
-        for f in lo..hi { if mask[f] { return .None } }
-        let base = perf_godot_pos(positions, stride, lo, feet1)
-        for f in lo..hi {
+    let merged_pads = coalesce_godot_spans(pad_spans.view_of())
+    for s in merged_pads.view_of() {
+        let base = perf_godot_pos(positions, stride, s.start, feet1)
+        for f in s.start..s.stop {
             let v = perf_godot_pos(positions, stride, f, feet1)
             worst = std.f64.max(worst, pv3_norm(pv3_sub(v, base)))
         }

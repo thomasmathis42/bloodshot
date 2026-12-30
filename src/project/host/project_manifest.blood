@@ -29,6 +29,7 @@ pub struct ProjectClip {
     pub speed_den: u64
     pub reverse: bool = false
     pub picture_clock: bool = false
+    pub pts_bias_ns: u64 = 0
     pub rect: Vec<f32>
     pub crop: Vec<f32>
     pub opacity: f32
@@ -169,6 +170,7 @@ pub struct ProjectLayer {
     pub slot: u64
     pub opaque_video: bool = false
     pub picture_clock: bool = false
+    pub pts_bias_ns: u64 = 0
     pub comp: u32 = 0u32
     pub image: u32
     pub exr_seq: u32 = 0u32
@@ -195,7 +197,7 @@ priv const PROJECT_MAX_TRIS: u64 = 32768
 pub fn project_runs(layers: [ProjectLayer], start: u64) -> (Vec<ProjectRun>, Vec<u64>, u64) fails { Error } {
     let order: Vec<u64> = Vec.with_capacity(layers.len)
     for i in 0..layers.len { order.push(i) }
-    order.sort_by_key(|i: u64| -> u64 { layers[i].at })
+    order.sort_by_key { i: u64 => layers[i].at }
     let runs: Vec<ProjectRun> = []
     let ids: Vec<u64> = Vec.with_capacity(layers.len)
     let offset: u64 = 0

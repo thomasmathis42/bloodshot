@@ -34,6 +34,7 @@ float rate_at(Grid a,Grid b,float3 p,float blend) {
 float vent_trail(constant FireBox &s,float3 uv,float elapsed) {
     float3 p=s.lo.xyz+uv*s.span.xyz-s.tip.xyz;
     float speed=length(s.jet.xz),rise=s.jet.y,tau=s.clock.w;
+    if (rise<=0.f || speed<=1e-6f) return 0;
     float2 axis=s.jet.xz/speed;
     float2 q=float2(dot(p.xz,axis),p.y);
     float lateral=dot(p.xz,float2(-axis.y,axis.x));
@@ -106,7 +107,7 @@ float ash_trail(constant FireBox &s,float3 uv) {
     float3 p=s.lo.xyz+uv*s.span.xyz-s.tip.xyz;
     float h=s.chemistry.x;
     float z=p.y/h;
-    if (z<=0 || z>=1) return 0;
+    if (z<=0 || z>=1 || s.jet.y<=0.f) return 0;
     float travel=z*(1+.33f*z)*h/s.jet.y;
     float born=(elapsed-travel)/trail.y;
     if (born<=0 || born>=1) return 0;
@@ -297,14 +298,41 @@ kernel void cluster_fire(constant FireBox &s [[buffer(0)]],device CoalLight *lig
     float3 power=sum[0].xyz*(dx.x*dx.y*dx.z*emScale);
     lights[id]=CoalLight{float4(xyz,5.6f*dot(dx,dx)),float4(power,dot(power,float3(1)))};
 }
+// Deterministic single-threadgroup chunked inclusive prefix scan (0 extra buffers).
+// Each thread reduces and writes a disjoint contiguous block; scanning the <= 256
+// block totals in order keeps sums[k+1] == sums[k] + localSum_k and avoids
+// cross-chunk 1-ULP inversions while improving accuracy over a serial scan.
 kernel void prefix_fire(constant FireBox &s [[buffer(0)]],device CoalLight *lights [[buffer(1)]],
-                        uint i [[thread_position_in_grid]]) {
-    if (i) return;
+                        uint tid [[thread_index_in_threadgroup]],uint tg [[threads_per_threadgroup]]) {
     uint3 n=uint3(s.grid.xyz)/4;
-    float acc=0;
-    for (uint j=0;j<n.x*n.y*n.z;++j) {
-        acc+=lights[j].power.w;
-        lights[j].power.w=acc;
+    uint total=n.x*n.y*n.z;
+    if (total==0u) return;
+    constexpr uint kMax=256u;
+    threadgroup float sums[kMax+1u];
+    uint tcount=min(tg,kMax);
+    uint chunk=(total+tcount-1u)/tcount;
+    uint lo=min(tid*chunk,total), hi=min(lo+chunk,total);
+    float localSum=0.f;
+    for (uint j=lo;j<hi;++j) {
+        float w=lights[j].power.w;
+        localSum+=(w>0.f) ? w : 0.f;
+    }
+    if (tid<tcount) sums[tid]=localSum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid==0u) {
+        float acc=0.f;
+        for (uint k=0u;k<tcount;++k) { float v=sums[k]; sums[k]=acc; acc+=v; }
+        sums[tcount]=acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lo>=hi) return;
+    float base=sums[tid], nextBase=sums[tid+1u], run=0.f, prev=base;
+    for (uint j=lo;j<hi;++j) {
+        float w=lights[j].power.w;
+        run+=(w>0.f) ? w : 0.f;
+        float v=clamp(base+run,prev,nextBase);
+        lights[j].power.w=v;
+        prev=v;
     }
 }
 // Collapse by position, not rank in the CDF. With only a few quantiles
@@ -379,24 +407,36 @@ kernel void illuminate_fire(constant FireBox &s [[buffer(0)]],device const CoalL
             float area=q.center.w;
             float mu=-dot(q.axis.xyz,d)*rsqrt(max(dot(d,d),1e-9f));
             float beam=q.axis.w<0 ? 1.f : smoothstep(q.axis.w,q.flux.w,mu);
-            if (area>0 && q.axis.w>=0) beam*=max(mu,0.f);
+            if (area>0 && (q.axis.w>=0 || q.axis.w<-1.5f)) beam*=max(mu,0.f);
             if (beam>0) {
                 float vis=s.streams.w>0 ? vent_t(image,s,uv,d) : smoke_t(gas1,s,uv,d);
+                float kScat=mix(.0194f,.0337f,s.span.w);
+                if (s.ext.look2.z>0.f && vis>0.f) {
+                    float bw=.5f*clamp(12.566371f*kScat,0.f,.99f);
+                    float v1=sqrt(vis),v2=sqrt(v1),v3=sqrt(v2);
+                    vis+=min(s.ext.look2.z,2.f)*(bw*v1+(bw*bw)*v2+(bw*bw*bw)*v3);
+                }
                 float gain=area<0 ? beam/(dot(d,d)-area) : area*beam/(dot(d,d)+area);
-                light+=q.flux.xyz*gain*vis*mix(.0194f,.0337f,s.span.w);
+                light+=q.flux.xyz*gain*vis*kScat;
             }
         }
-        uint3 size=uint3(s.grid.xyz)/4,tiles=smoke_tiles(size);
-        uint begin=size.x*size.y*size.z;
-        float3 fill=0;
-        for (uint j=0;j<tiles.x*tiles.y*tiles.z;++j) {
-            CoalLight src=lights[begin+j];
-            if (src.power.w<1e-7f) continue;
-            float3 d=src.center.xyz-p;
-            float vis=smoke_t(gas1,s,uv,d);
-            fill+=src.power.xyz*(vis/(dot(d,d)+src.center.w+.0051f));
+        float fsScale=s.ext.look3.w;
+        if (fsScale>0.f) {
+            uint3 size=uint3(s.grid.xyz)/4,tiles=smoke_tiles(size);
+            uint begin=size.x*size.y*size.z;
+            float fsTight=s.ext.look4.x;
+            float3 fill=0;
+            for (uint j=0;j<tiles.x*tiles.y*tiles.z;++j) {
+                CoalLight src=lights[begin+j];
+                if (src.power.w<1e-7f) continue;
+                float3 d=src.center.xyz-p;
+                float vis=smoke_t(gas1,s,uv,d);
+                if (fsTight!=1.f) vis=powr(max(vis,0.f),fsTight);
+                fill+=src.power.xyz*(vis/(dot(d,d)+src.center.w+.0051f));
+            }
+            if (fsScale!=1.f) fill*=fsScale;
+            light+=fill*(mix(.109f,.035f,s.span.w)/12.566371f);
         }
-        light+=fill*(mix(.109f,.035f,s.span.w)/12.566371f);
         // Pale ash scatters a larger fraction of incident light than
         // black soot. Keep it out of the emissive importance table.
         float3 tint=s.streams.w>0 ? float3(.96f,.97f,.98f) : float3(.77f,.85f,.93f);

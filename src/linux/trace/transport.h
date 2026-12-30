@@ -2,13 +2,26 @@
 #include "sampling.h"
 
 typedef struct {
+  V2 uv,dx,dy;
+  V p,n;
+  float pitch,scale;
+} PtMaskCoord;
+typedef struct {
   Axes frame,coat_frame;
   V p,local,geometric,base,emission;
-  float rough,coat_rough,metal,water,ao,footprint;
+  float rough,coat_rough,coat_widen,metal,water,ao,footprint;
   bool front;
   V level;
   V2 tissue,strand;
+  float weft,weft_share,weft_rough;
+  V swatch;
+  float coat;
+  const Maps *maps;
+  const BsMatExt *ext;
+  PtMaskCoord mask;
+  float err;
 } Surface;
+static inline V pt_offset(const Surface *s,V n) { return offset_err(s->p,n,s->err); }
 #define RibbonRadius 1.e-30f
 static inline V pt_fiber_origin(const Surface *s,V d) {
   float bias=0x1p-20f*hi(1,peak(vabs(s->p)));
@@ -29,8 +42,11 @@ typedef struct {
   const Material *m;
   Axes frame,coat_frame;
   V view,coat_view,kd,f0,f0_diel,boost,substrate,coat_boost,return_path,fuzz_color,fuzz_ltc;
-  V2 alpha;
-  float tail,tail_diel,diffuse_rough,fuzz_weight,pf,coat,gloss,ps,pc,through;
+  V tail,tail_diel,weft_f0,weft_boost;
+  V2 alpha,weft_alpha,fwd,weft_tt_scale;
+  V4 coat_param;
+  float diffuse_rough,fuzz_weight,pf,coat,film_nm,gloss,ps,pc,through,weft_share;
+  uint8_t cloth_mode; // 0 = GGX, 1 = microcylinder warp (along V), 2 = weft (along U)
   bool fiber;
   Fiber strand;
 } Lobes;
@@ -43,7 +59,7 @@ typedef struct {
   float length,pdf,specular_scale;
   bool delta;
   const Object *star;
-  unsigned ignore;
+  unsigned ignore,group;
 } Source;
 // The mesh is a handle, not an aperture. A point emits intensity per
 // solid angle, independent of the size or normal of its housing.
@@ -63,18 +79,66 @@ static inline V pt_point_flux(const Maps *maps,const Material *m,V outgoing,floa
   }
   return m->emit.xyz*(cone/(m->cone.z+d2));
 }
+// Sample a spherical PointLight3D (radius = m->lamp.z > 0) uniformly over its
+// visible solid-angle cap when outside, or uniformly over its surface when
+// inside. Mirrors sample_point_sphere in pathtrace_light.metal.inc.
+static inline bool pt_sample_point_sphere(const Material *m,V origin,float a,float b,
+                                          V *dir,float *dist,float *d2_out,float *gain_out) {
+  V to=m->origin.xyz-origin;
+  float d2=dot(to,to),r=m->lamp.z,r2=r*r;
+  *d2_out=d2;
+  if (d2>r2) {
+    float s2=sat(r2/d2),h=s2/(1.f+sqrtf(hi(0.f,1.f-s2))),k=a*h;
+    V2 ring=disk(b,hi(0.f,k*(2.f-k)));
+    V l=mul(basis(to/sqrtf(d2)),v3(ring.x,ring.y,1.f-k));
+    float along=dot(to,l);
+    V lateral=to-along*l;
+    *dir=l;
+    *dist=hi(0.f,along-sqrtf(hi(0.f,r2-dot(lateral,lateral))));
+    *gain_out=2.f/(2.f-h);
+    return true;
+  }
+  float z=1.f-2.f*a;
+  V2 ring=disk(b,hi(0.f,1.f-z*z));
+  V delta=to+r*v3(ring.x,ring.y,z);
+  float sd2=dot(delta,delta);
+  if (sd2<=1.e-12f) return false;
+  *dist=sqrtf(sd2);
+  *dir=delta/(*dist);
+  *gain_out=1.f;
+  return true;
+}
 typedef struct {
   V normal,tint,local;
   float z,rough,second;
   uint32_t id;
 } Guide;
+enum { PtLightGroupCount=8 };
 typedef struct {
-  unsigned width,height,control;
+  V g[PtLightGroupCount];
+} PtLightGroups;
+static inline void pt_lg_add(PtLightGroups *lg,unsigned group,V power) {
+  if (lg) lg->g[group&7u]+=power;
+}
+typedef struct {
+  V volume,sky,transmittance;
+} PtMedia;
+typedef struct {
+  unsigned width,height,roi_x,roi_y,roi_w,roi_h,control;
+  bool cropped;
   World *world;
   Lens lens;
   const float *backdrop;
   V4 *output;
+  V4 *glossy;
+  bool has_glossy,denoised;
+  const V4 *denoised_out;
   Guide *guide;
+  PtMedia *media;
+  V *matte;
+  bool has_matte;
+  PtLightGroups *groups;
+  bool has_groups;
   const uint32_t *budget;
   struct Reservoir *di;
   unsigned fields;
@@ -95,10 +159,21 @@ static inline bool pt_lamp_hidden_field(const Material *m) {
   float k=m->finish.w;
   return (k==5 && m->lamp.w==2) || ((k==2 || k==7) && m->lamp.w==0);
 }
+static inline unsigned pt_lamp_ignore(const Material *m) {
+  float k=m->finish.w;
+  return (k==1 || k==2 || k==3 || k==7 || k==8) ? (unsigned)m->cone.w : 0u;
+}
 static inline float pt_filter_glossy_alpha(float prev,float lobe_alpha,float fg) {
   if (fg<=0.f) return prev;
   float k=fg/(fg+1.f);
   return hi(prev,bound(lobe_alpha*k,0.f,1.f));
+}
+// Receiver normal for light-tree importance; (0,0,0) when a closure can accept
+// light from behind frame.z so no contributing emitter is ever culled.
+static inline V pt_light_tree_normal(const Lobes *l) {
+  if (l->fiber || l->through>0.f) return rgb(0);
+  if (l->coat>0.f && dot(l->coat_frame.z,l->frame.z)<0.9999f) return rgb(0);
+  return l->frame.z;
 }
 static inline float mis(float a,float b) { return 1/(1+sq(b/hi(1.e-30f,a))); }
 static inline float fresnel(float ci,float eta,float *ct) {
@@ -110,7 +185,11 @@ static inline float fresnel(float ci,float eta,float *ct) {
 #pragma GCC visibility push(hidden)
 void pt_specialize(World *w);
 float pt_noise(V p);
+Surface pt_surface_yarn(const World *w,Hit hit,Ray ray,float time,float width,Axes frame,bool raster,bool allow_pom,float yarn);
 Surface pt_surface(const World *w,Hit hit,Ray ray,float time,float width,Axes frame,bool raster,bool allow_pom);
+Surface pt_sphere_surface(const World *w,Hit hit,Ray ray,float time,float width,Axes frame,bool raster);
+float pt_sheer_hit_tau(const World *w,Hit h,uint32_t sheer,V dir,float time,V *geom_out,V *pos_out);
+void pt_weather_ao(const World *w,const BsMatExt *ext,Surface *s,float time,Net n,unsigned key,unsigned depth);
 float pt_fiber_exit(const World *w,const Surface *s,const Material *m,Ray r,float time,
                     float end,unsigned mask);
 float pt_fiber_impact(V axis,V view,V r,V edge,float turn);
@@ -121,24 +200,31 @@ V pt_diffuse(const World *w,unsigned id,float time,float width,Net n,unsigned ke
 V pt_film(const Material *m,float cosine);
 void pt_init_ggx(void);
 const void *pt_energy(size_t *n);
+const char *pt_vulkan(Scene *s,Exposure *e,bool force);
 const char *pt_gpu(Scene *s,Exposure *e,bool *active);
 Lobes pt_finish(const Material *m,const Surface *s,V view);
 Response pt_eval(const Lobes *l,V dir);
+V pt_eval_coat(const Lobes *l,V dir);
 V pt_scatter(const Lobes *l,float a,float b,float z);
+bool pt_rough_dielectric(const Material *m,const Surface *s,V in_dir,float eta,
+                         float tr_rough,unsigned depth,float u0,float u1,float u2,
+                         V *weight,V *out_dir,bool *transmit,bool *tir);
 float pt_clean(const World *w,const Object *o,V p,float ci,float width);
-float pt_light_pdf(const World *w,const Object *o,Ray r,float dist);
+float pt_light_pdf(const World *w,const Object *o,Ray r,float dist,V lt_p,V lt_n);
 bool pt_glint(const World *w,Ray r,float time,Net n,unsigned depth,uint32_t mask,
-              float width,float pitch,V *value);
+              float width,float pitch,V *value,PtLightGroups *lg,V lg_scale);
 Hit pt_panes(const World *w,Hit h,Ray *r,float time,Net n,unsigned depth,float pitch,
              uint32_t *mask,V *weight,V *sum,float *pdf,V share,bool exterior,
-             float fog_dist,float fog_op);
-V pt_escaped_direct(const World *w,V d,float pdf);
-V pt_escaped(const World *w,V d,float pdf,const float *bg);
+             float fog_dist,float fog_op,V *eye_vol);
+V pt_escaped_direct(const World *w,V d,float pdf,PtLightGroups *lg,V lg_scale);
+V pt_escaped(const World *w,V d,float pdf,const float *bg,PtLightGroups *lg,V lg_scale);
 V pt_emitted(const World *w,const Object *o,V p,V outgoing);
 Source pt_propose(const World *w,V p,float a,float b,float select,bool last);
 V pt_visibility_from(const World *w,V p,V d,float length,float time,float start,unsigned ignore);
 V pt_visibility(const World *w,V p,V d,float length,float time);
-V pt_direct(const World *w,const Surface *s,const Lobes *l,float time,Net n,unsigned depth,bool last);
+V pt_direct(const World *w,const Surface *s,const Lobes *l,float time,Net n,unsigned depth,bool last,
+            V *diff_out,unsigned *group_out);
 const char *pt_photons(Exposure *exp);
 void pt_filter(const Exposure *exp,V4 *temp);
+void pt_reveal_apply(const Exposure *exp,const PtReveal *rev);
 #pragma GCC visibility pop

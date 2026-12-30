@@ -70,7 +70,7 @@ pub enum ColliderShape {
 
 /// One shape attached to a rigid body with a local offset and rotation.
 @derive(Copy)
-pub struct Collider {
+pub struct RigidCollider {
     pub shape: ColliderShape
     pub offset: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
     pub rotation: RigidQuat = RigidQuat {}
@@ -100,7 +100,7 @@ pub struct BodySpec {
     /// Bodies sharing the same `.Some(group)` skip body-vs-body collisions
     /// (for example sibling panels bolted to one chassis). `.None` collides normally.
     pub no_collide_group: Option<u32> = .None
-    pub colliders: Vec<Collider> = []
+    pub colliders: Vec<RigidCollider> = []
 }
 
 /// Infinite static half-space `dot(normal, p) >= offset`.
@@ -132,6 +132,7 @@ pub struct StaticTriMesh {
     priv tri_order: Vec<u32>
     priv tri_bounds: Vec<RigidAabb>
     priv tri_normals: Vec<V3>
+    priv active_edges: Vec<u8>
 }
 
 /// Build a BVH-accelerated static triangle mesh collider from a `Mesh3D`.
@@ -179,6 +180,7 @@ pub fn StaticTriMesh.from_mesh(mesh: Mesh3D, surface: SurfaceKind) -> StaticTriM
     if n > 0 {
         build_tri_bvh(mut nodes, mut tri_order, tri_bounds, centroids, 0, n)
     }
+    let active_edges = build_active_edge_masks(mesh.positions, indices, tri_normals)
     StaticTriMesh {
         positions: mesh.positions.clone()
         indices
@@ -187,6 +189,7 @@ pub fn StaticTriMesh.from_mesh(mesh: Mesh3D, surface: SurfaceKind) -> StaticTriM
         tri_order
         tri_bounds
         tri_normals
+        active_edges
     }
 }
 
@@ -238,9 +241,10 @@ priv fn build_tri_bvh(
 }
 
 /// Collect indices of all triangles whose AABB overlaps `query` in deterministic order.
-priv fn trimesh_query_aabb(tm: StaticTriMesh, query: RigidAabb, mut out: Vec<u32>) {
+priv fn trimesh_query_aabb(tm: StaticTriMesh, query: RigidAabb, mut stack: Vec<u32>, mut out: Vec<u32>) {
     if tm.nodes.is_empty() { return }
-    let stack: Vec<u32> = [0u32]
+    stack.clear()
+    stack.push(0u32)
     while !stack.is_empty() {
         let ni = stack.pop() catch { NotFound => break }
         let node = tm.nodes[ni.to_u64()]
@@ -442,6 +446,9 @@ pub struct RigidConfig {
     pub ccd_enabled: bool = true
     /// Enable Temporal Gauss-Seidel (TGS) incremental-pose stabilization.
     pub tgs_enabled: bool = true
+    /// Enable opt-in opposing-contact squeeze detection, adaptive pinch
+    /// iteration budgeting, and positional/compliance relief on pinched bodies.
+    pub squeeze_relief: bool = false
 }
 
 /// Instantaneous kinematic state of one rigid body.

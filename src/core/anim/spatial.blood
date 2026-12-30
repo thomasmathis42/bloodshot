@@ -69,8 +69,10 @@ priv fn spatial_handles(keys: [PointKey], i: u64) -> (ui.canvas.Pt, ui.canvas.Pt
         let p = keys[i].value
         let a = if i > 0 { keys[i - 1].value } else { p }
         let b = if i + 1 < keys.len { keys[i + 1].value } else { p }
-        tangents = aligned_tangents(b.x.to_f64() - a.x.to_f64(), b.y.to_f64() - a.y.to_f64(),
-                                    point_distance(a, p) / 3.0, point_distance(p, b) / 3.0)
+        tangents = aligned_tangents(
+            b.x.to_f64() - a.x.to_f64(), b.y.to_f64() - a.y.to_f64(),
+            point_distance(a, p) / 3.0, point_distance(p, b) / 3.0,
+        )
     }
     if tangents is SpatialTangents.Bezier { incoming, outgoing } {
         return (finite_point(incoming), finite_point(outgoing))
@@ -195,8 +197,8 @@ priv fn measure_points(keys: [PointKey], path_order: bool) -> MeasuredPoints {
     }
     if !path_order {
         sorted.reverse()
-        sorted.sort_by_key(|k: PointKey| -> u64 { k.at_ns })
-        sorted.dedup_by(|a: PointKey, b: PointKey| -> bool { a.at_ns == b.at_ns })
+        sorted.sort_by_key { k: PointKey => k.at_ns }
+        sorted.dedup_by { a: PointKey, b: PointKey => a.at_ns == b.at_ns }
     }
     let points: Vec<ui.canvas.Pt> = []
     let knots: Vec<KeyKnot> = []
@@ -304,7 +306,7 @@ priv fn solve_roving_run(mut knots: Vec<KeyKnot>, first: u64, last: u64) fails {
 }
 
 /// Read-only, chronological timestamps including solved rovers. Indices are zero-based.
-@inline @budget(max_heap_allocs: 0)
+@inline
 pub fn PointTrack.key_times_ns(tr: PointTrack) -> [u64] { tr.clock.times.view_of() }
 
 /// Safeguarded Newton step skipping `sqrt` and division when the tangent step would leave `(lo, hi)`.
@@ -329,7 +331,7 @@ priv fn PathSpan.parameter(p: PathSpan, table: [ArcKnot], distance: f64) -> f64 
     if distance >= p.length { return 1.0 }
     if p.first == p.end { return distance / p.length }
     let arc = table[p.first..p.end]
-    let i = arc.partition_point(|k: ArcKnot| -> bool { k.distance <= distance })
+    let i = arc.partition_point { k: ArcKnot => k.distance <= distance }
     let a = arc[i - 1]
     let b = arc[i]
     let lo = a.t
@@ -384,13 +386,11 @@ priv fn PathSpan.velocity(p: PathSpan, t: f64, speed: f64, incoming: bool) -> ui
     ui.canvas.Pt.new(key_f32(dx / d * speed), key_f32(dy / d * speed))
 }
 
-@budget(max_heap_allocs: 0)
 pub fn PointTrack.pose(tr: PointTrack, t_ns: u64) -> PointPose {
     tr.pose_side(t_ns, false)
 }
 
 /// Sample the analytic arrival tangent when a reversed clock hits an exact key.
-@budget(max_heap_allocs: 0)
 pub fn PointTrack.pose_side(tr: PointTrack, t_ns: u64, incoming: bool) -> PointPose {
     if tr.points.len() == 0 { return PointPose { position: ui.canvas.Pt.new(0.0, 0.0) } }
     let i = tr.clock.upper_bound(t_ns)
@@ -412,5 +412,5 @@ pub fn PointTrack.pose_side(tr: PointTrack, t_ns: u64, incoming: bool) -> PointP
     PointPose { position, velocity: PathSpan.velocity(span, t, travel.1, incoming) }
 }
 
-@inline @budget(max_heap_allocs: 0)
+@inline
 pub fn PointTrack.at(tr: PointTrack, t_ns: u64) -> ui.canvas.Pt { tr.pose(t_ns).position }

@@ -3,7 +3,7 @@ namespace tools.catalog
 
 // ── Commands & recipes ─────────────────────────────────────────────────────────────────────────
 
-priv fn scan_project_examples(cli: str) -> Vec<(str, u64, str)> {
+priv fn collect_project_examples(cli: str) -> Vec<(str, u64, str)> {
     let out: Vec<(str, u64, str)> = []
     let lines = std.text.lines(cli)
     for i in 0..lines.len() {
@@ -18,13 +18,13 @@ priv fn scan_project_examples(cli: str) -> Vec<(str, u64, str)> {
     out
 }
 
-priv fn scan_commands(mut idx: Index, root: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+priv fn collect_commands(mut idx: Index, root: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let lines = std.text.lines(std.sys.Fs.read_text("$root/scripts/bloodshot")?)
     let dispatch: Set<str> = Set.new()
     for raw in lines {
         if raw.starts_with("  ") && raw.ends_with(")") && raw.len() > 3 {
             let mid = sub(raw, 2, raw.len() - 1)
-            if std.text.skip_bytes(mid, 0, |b| is_lower(b) || b == '|' || b == '_' || b == '-') == mid.len() {
+            if std.text.skip_bytes(mid, 0, { b => is_lower(b) || b == '|' || b == '_' || b == '-' }) == mid.len() {
                 for n in mid.split("|") { let _ = dispatch.insert(n.clone()) }
             }
         }
@@ -44,11 +44,11 @@ priv fn scan_commands(mut idx: Index, root: str) needs { std.sys.Fs } fails { st
             if t.byte(k) != ' ' { continue }
             if t.matches_at(k, "  ") {
                 sa = k
-                se = std.text.skip_bytes(t, k + 2, |b| b == ' ')
+                se = std.text.skip_bytes(t, k + 2) { b => b == ' ' }
                 break
             }
             if k + 3 < t.len() && is_upper(t.byte(k + 1)) && is_lower(t.byte(k + 2)) {
-                let r = std.text.skip_bytes(t, k + 3, |b| is_lower(b))
+                let r = std.text.skip_bytes(t, k + 3) { b => is_lower(b) }
                 if r < t.len() && t.byte(r) == ' ' {
                     sa = k
                     se = k + 1
@@ -70,7 +70,7 @@ priv fn scan_commands(mut idx: Index, root: str) needs { std.sys.Fs } fails { st
     if !dispatch.contains_str("project") { return }
     let cli = std.sys.Fs.read_text("$root/src/project/cli/dispatch.blood")?
     let usage: Map<str, (u64, str)> = Map.new()
-    for (cmd, line, ex) in scan_project_examples(cli) { if !usage.contains_str(cmd) { usage.insert(cmd.clone(), (line, ex.clone())) } }
+    for (cmd, line, ex) in collect_project_examples(cli) { if !usage.contains_str(cmd) { usage.insert(cmd.clone(), (line, ex.clone())) } }
     let clines = std.text.lines(cli)
     for i in 0..clines.len() {
         let t = clines[i].trim()
@@ -79,7 +79,7 @@ priv fn scan_commands(mut idx: Index, root: str) needs { std.sys.Fs } fails { st
         let sep = inner.find("\", \"") catch { NotFound => continue }
         let cmd = sub(inner, 0, sep)
         let sum = sub(inner, sep + 4, inner.len())
-        if cmd.len() == 0 || sum.contains("\"") || std.text.skip_bytes(cmd, 0, |b| is_word(b) || b == '-') != cmd.len() { continue }
+        if cmd.len() == 0 || sum.contains("\"") || std.text.skip_bytes(cmd, 0, { b => is_word(b) || b == '-' }) != cmd.len() { continue }
         let name = "bloodshot project $cmd"
         let flag = if cmd == "schema" { "--index" } else { "--help" }
         let (rl, sig) = usage.get_cloned_str(cmd) ?? (i + 1, "./scripts/$name $flag")
@@ -209,7 +209,7 @@ priv fn read_raw_schema_file(path: str, mut out: std.bytes.Bytes)
     for raw in std.text.lines(text) {
         let t = raw.trim()
         let rest = t.strip_prefix("out.push_str(r") catch { NotFound => continue }
-        let hashes = std.text.skip_bytes(rest, 0, |b| b == '#')
+        let hashes = std.text.skip_bytes(rest, 0) { b => b == '#' }
         if hashes == 0 || hashes >= rest.len() || rest.byte(hashes) != '"' { continue }
         let tail_len = hashes + 2
         if rest.len() < hashes + 1 + tail_len { continue }
@@ -248,7 +248,7 @@ priv fn find_schema_section_src(files: [(str, str)], sec: str, fallback: str) ->
     "$fallback:1"
 }
 
-priv fn scan_project_recipes(mut idx: Index, root: str, schema_override: Option<str>)
+priv fn collect_project_recipes(mut idx: Index, root: str, schema_override: Option<str>)
     needs { std.sys.Fs } fails { Refused, std.sys.IoError, std.Malformed } {
     let raw = if schema_override is .Some(s) { s.clone() } else { load_project_schema_json(root)? }
     let sections = std.json.Value.parse(raw) catch { std.json.Bad { .. } => fail Refused { detail: "invalid schema JSON" } }
@@ -323,7 +323,7 @@ priv fn scan_project_recipes(mut idx: Index, root: str, schema_override: Option<
     }
     let cli = "src/project/cli/dispatch.blood"
     let text = std.sys.Fs.read_text("$root/$cli")?
-    let exs = scan_project_examples(text)
+    let exs = collect_project_examples(text)
     let still = find_variant(idx, exs.view_of(), cli, "still", "--engine linear")
     if jget(sections, "key_edit") is .Some(v) && jget(v, "example") is .Some(a) && jget(v, "range") is .Some(b) {
         out.push(recipe(RecipeSpec {

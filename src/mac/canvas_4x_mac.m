@@ -73,8 +73,14 @@ BLOODSHOT_EXPORT uint64_t bloodshot_canvas_4x_image(
 
 bool bs_canvas_4x_bind_video(uint64_t handle, uint64_t slot, CVPixelBufferRef pixels, uint32_t flags) {
     UI_HOST_BORROW(UiMetal, m, &g_4x, handle);
-    return m && slot <= UI_MAX_EXTERNAL &&
+    return m && slot != 0 && slot <= UI_MAX_EXTERNAL && pixels &&
         ui_metal_set_external(m, (uint32_t)slot, ExternalSource_PixelBuffer, pixels, flags);
+}
+
+bool bs_canvas_4x_bind_texture(uint64_t handle, uint64_t slot, id<MTLTexture> tex, uint32_t flags) {
+    UI_HOST_BORROW(UiMetal, m, &g_4x, handle);
+    return m && slot != 0 && slot <= UI_MAX_EXTERNAL && tex &&
+        ui_metal_set_external(m, (uint32_t)slot, ExternalSource_MetalTexture, (__bridge void *)tex, flags);
 }
 
 // Save flat stills directly, avoiding the post-pass canvas and a second full-size surface.
@@ -142,6 +148,15 @@ BLOODSHOT_EXPORT void bloodshot_canvas_4x_flush(
             }
             g_replay = (BsReplay){ .owner = handle };
         }
+        if (!(nq | nt | ni | nr | ns | nm | nc) && bs_cv_try_empty_scene3d_base_locked()) {
+            pthread_mutex_unlock(&bs_cv_mu);
+            return;
+        }
+        if (!(nt | ni | nr | ns | nc) && nm == 1 && images && (!nq || quads) &&
+            bs_cv_try_deep_video_sync_locked(quads, nq, images)) {
+            pthread_mutex_unlock(&bs_cv_mu);
+            return;
+        }
         const size_t sizes[BS_KEY_PARTS] = {sizeof(sizes), nq * sizeof(*quads), nt * sizeof(*tris),
             nr * sizeof(*runs), len, ns * sizeof(*strokes), nm * sizeof(*images), nc * sizeof(*clips)};
         const void *data[BS_KEY_PARTS] = {sizes, quads, tris, runs, text, strokes, images, clips};
@@ -157,10 +172,11 @@ BLOODSHOT_EXPORT void bloodshot_canvas_4x_flush(
         ui_metal_render_frame(m, quads, (uint32_t)nq, tris, (uint32_t)nt, icons, (uint32_t)ni,
             runs, (uint32_t)nr, text, len, strokes, (uint32_t)ns, images, (uint32_t)nm,
             clips, (uint32_t)nc, 0.0f, UI_METAL_FRAME_OFFSCREEN);
-        if (batch && batch.status < MTLCommandBufferStatusCompleted) [batch waitUntilCompleted];
+        char batch_err[BS_ERR_CAP] = {0};
+        const bool batch_ok = !batch || bs_metal_wait(batch, "4x GPU canvas batch failed", batch_err, sizeof(batch_err));
         pthread_mutex_lock(&bs_cv_mu);
-        if (!g_replay.draw || !bs_cv_completed_locked() || (batch && batch.status != MTLCommandBufferStatusCompleted)) {
-            bs_cv_fail("4x GPU canvas submission failed");
+        if (!g_replay.draw || !bs_cv_completed_locked() || !batch_ok) {
+            bs_cv_fail(batch_err[0] ? batch_err : "4x GPU canvas submission failed");
             g_cv.step_ok = false;
             if (g_replay.record) g_replay.record->len = 0;
         }

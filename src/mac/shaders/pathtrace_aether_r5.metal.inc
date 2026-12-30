@@ -39,7 +39,7 @@ inline float r5_samp_dr(float xi, float g, float a) {
     return ((as_type<uint>(mu) & 0x7f800000u) != 0x7f800000u) ? clamp(mu, -1.0f, 1.0f) : r5_samp_hg(xi, g);
 }
 
-inline float r5_sig_tau(Grid sigL, float3 uv0, float3 duv, float ds0, float maxD) {
+inline float r5_sig_tau(Grid sigL, float3 uv0, float3 duv, float ds0, float maxD, float shadowDens = 1.0f) {
     float t = 0.0f, ds = ds0, tau = 0.0f;
     for (int k = 0; k < 32 && t < maxD && tau < 28.0f; ++k) {
         float st = min(ds, maxD - t);
@@ -47,7 +47,7 @@ inline float r5_sig_tau(Grid sigL, float3 uv0, float3 duv, float ds0, float maxD
         if (any(uv < 0.0f) || any(uv > 1.0f)) break;
         float4 v = float4(sigL.sample(ae_zero, uv, level(0.0f)));
         if (v.z > 0.5f) return 36.0f;
-        tau += v.x * st;
+        tau += (v.x * shadowDens) * st;
         t += st; ds *= 1.12f;
     }
     return tau;
@@ -55,6 +55,9 @@ inline float r5_sig_tau(Grid sigL, float3 uv0, float3 duv, float ds0, float maxD
 
 kernel void ae_r5_init(constant FireBox &s [[buffer(0)]], constant AetherUni &au [[buffer(1)]],
                        device const CoalLight *lights [[buffer(2)]],
+                       device const Object *obj [[buffer(3)]],
+                       metal::raytracing::instance_acceleration_structure shadowTree [[buffer(4)]],
+                       constant uint4 &shadowMeta [[buffer(5)]],
                        Grid dMip [[texture(0)]], Skin shape [[texture(1)]],
                        Output sigL [[texture(2)]], Output ptsE1 [[texture(3)]],
                        uint3 i [[thread_position_in_grid]]) {
@@ -83,9 +86,14 @@ kernel void ae_r5_init(constant FireBox &s [[buffer(0)]], constant AetherUni &au
         return;
     }
     float maxD = length(s.span.xyz);
-    float trS = (au.sunDir.w > 0.5f) ? exp(-ae_cone_tau(dMip, s, wp, normalize(au.sunDir.xyz), maxD)) : 0.0f;
+    float trS = 0.0f;
+    if (au.sunDir.w > 0.5f) {
+        float3 sd = normalize(au.sunDir.xyz);
+        if (!ae_shadow_occluded(shadowTree, obj, shadowMeta, wp, sd, INFINITY, 0u))
+            trS = exp(-ae_cone_tau(dMip, s, wp, sd, maxD));
+    }
     float3 w0 = clamp(au.albedo.rgb, float3(0.0f), float3(0.999f));
-    if (dot(w0, float3(1.0f)) < 1e-4f) w0 = float3(0.92f, 0.93f, 0.95f);
+    if (au.ext.meta.x <= 0.5f && (uint(au.mode.y) & 32u) != 0u && dot(w0, float3(1.0f)) < 1e-4f) w0 = float3(0.92f, 0.93f, 0.95f);
     float cell = s.span.y / s.grid.y;
     float3 pE = float3(0.0f);
     for (uint j = 0; j < 8u; j++) {
@@ -96,22 +104,32 @@ kernel void ae_r5_init(constant FireBox &s [[buffer(0)]], constant AetherUni &au
         float3 ldir = dl / dist;
         float area = q.center.w, mu = -dot(q.axis.xyz, ldir);
         float beam = (q.axis.w < 0.0f) ? 1.0f : smoothstep(q.axis.w, q.flux.w, mu);
-        if (area > 0.0f && q.axis.w >= 0.0f) beam *= max(mu, 0.0f);
+        if (area > 0.0f && (q.axis.w >= 0.0f || q.axis.w < -1.5f)) beam *= max(mu, 0.0f);
         if (beam <= 0.0f) continue;
         float soft = max(abs(area), cell * cell * 4.0f);
         float gain = (area < 0.0f) ? (beam / (d2 + soft)) : (area * beam / (d2 + soft));
+        uint ign = ((j < 4u ? shadowMeta.y : shadowMeta.z) >> ((j & 3u) * 8u)) & 255u;
+        if (ae_shadow_occluded(shadowTree, obj, shadowMeta, wp, ldir, dist, ign)) continue;
         pE += q.flux.xyz * (gain * exp(-ae_cone_tau(dMip, s, wp, ldir, dist)) * w0);
     }
-    if ((uint(au.mode.y) & 32u) == 0u && (s.power.x + s.power.y + s.power.z) > 1e-4f) {
+    float fsScale = au.ext.look3.w;
+    if ((uint(au.mode.y) & 32u) == 0u && fsScale > 0.0f && (s.power.x + s.power.y + s.power.z) > 1e-4f) {
         uint3 sz = uint3(s.grid.xyz) / 4u, tiles = (sz + 5u) / 6u;
         uint begin = sz.x * sz.y * sz.z;
         float soft2 = max(cell * cell * 18.0f, 0.004f * maxD * maxD);
+        float fsTight = au.ext.look4.x;
+        float coalCap = (fsTight == 1.0f) ? 56.0f : min(56.0f / fsTight, 120.0f);
         for (uint j = 0; j < tiles.x * tiles.y * tiles.z; j++) {
             CoalLight src = lights[begin + j];
             if (src.power.w < 1e-5f) continue;
             float3 dl = src.center.xyz - wp;
             float d2 = dot(dl, dl), dist = sqrt(max(d2, 1e-6f));
-            pE += src.power.xyz * (w0 * exp(-ae_cone_tau(dMip, s, wp, dl / dist, dist)) / (d2 + src.center.w + soft2));
+            // Internal firelight uses fire_scatter_tightness alone, decoupled from external shadow_density.
+            float tauC = ae_cone_tau(dMip, s, wp, dl / dist, dist, coalCap, false, false);
+            if (fsTight != 1.0f) tauC *= fsTight;
+            float trC = exp(-tauC);
+            if (fsScale != 1.0f) trC *= fsScale;
+            pE += src.power.xyz * (w0 * trC / (d2 + src.center.w + soft2));
         }
     }
     sigL.write(half4(half(min(sig, 60000.0f)), half(trS), 0.0h, 1.0h), i);
@@ -135,7 +153,14 @@ kernel void ae_r5_gather(constant FireBox &s [[buffer(0)]], constant AetherUni &
     float3 ref = abs(kSun.y) < 0.95f ? float3(0,1,0) : float3(1,0,0);
     float3 tx = normalize(cross(ref, kSun)), ty = cross(kSun, tx);
     float g1 = clamp(au.skyRad.w, -0.95f, 0.98f);
+    float wb = (orderK == 2 && au.ext.look2.y > 0.0f) ? clamp(au.ext.look2.y, 0.0f, 1.0f) : 0.0f;
+    float gb = (wb > 0.0f) ? clamp(au.ext.look2.x, -0.95f, 0.0f) : 0.0f;
     float d_um = au.optics.x;
+    if (orderK == 2 && d_um < 2.0f && (uint(au.mode.y) & 32u) != 0u && au.ext.look2.z > 0.0f && wb == 0.0f) {
+        float3 w0p = clamp(au.albedo.rgb, float3(0.0f), float3(0.999f));
+        if (au.ext.meta.x <= 0.5f && dot(w0p, float3(1.0f)) < 1e-4f) w0p = float3(0.92f, 0.93f, 0.95f);
+        if (dot(w0p, float3(0.2126f, 0.7152f, 0.0722f)) >= 0.5f) d_um = 5.0f;
+    }
     float gh=0, gd=0, a=0, wd=0;
     bool useHgd = (orderK == 2 && d_um >= 2.0f);
     if (useHgd) r5_hgd(d_um, gh, gd, a, wd);
@@ -150,7 +175,15 @@ kernel void ae_r5_gather(constant FireBox &s [[buffer(0)]], constant AetherUni &
         float xi1 = (float(m) + fract(u1o + 0.618033989f * float(m))) / float(M);
         float xi2 = fract(u2o + 0.754877666f * float(m));
         float xi3 = fract(u1o * 0.5f + 0.569840291f * float(m));
-        float mu = useHgd ? ((xi3 < wd) ? r5_samp_dr(xi1, gd, a) : r5_samp_hg(xi1, gh)) : r5_samp_hg(xi1, gCone);
+        float mu;
+        if (wb > 0.0f && xi3 < wb) {
+            mu = r5_samp_hg(xi1, gb);
+        } else if (useHgd) {
+            float xh = (wb > 0.0f) ? ((xi3 - wb) / max(1.0f - wb, 1e-6f)) : xi3;
+            mu = (xh < wd) ? r5_samp_dr(xi1, gd, a) : r5_samp_hg(xi1, gh);
+        } else {
+            mu = r5_samp_hg(xi1, gCone);
+        }
         float st = sqrt(max(0.0f, 1.0f - mu*mu)), phi = 6.2831853f * xi2;
         float cp, sp = sincos(phi, cp);
         float3 march = -normalize(tx*(st*cp) + ty*(st*sp) + kSun*mu);
@@ -199,11 +232,11 @@ kernel void ae_r5_setup(constant FireBox &s [[buffer(0)]], constant AetherUni &a
         float y = 1.0f - (float(m) + 0.5f) * 0.25f;
         float r = sqrt(max(0.0f, 1.0f - y*y)), th = 2.39996323f * float(m) + uo * 6.283185f;
         float cth, sth = sincos(th, cth);
-        openSky += exp(-r5_sig_tau(sigL, uv, float3(cth*r, y, sth*r) * invSpan, ds0, maxD));
+        openSky += exp(-r5_sig_tau(sigL, uv, float3(cth*r, y, sth*r) * invSpan, ds0, maxD, au.ext.look1.w));
     }
     openSky *= 0.125f;
     float3 w0 = clamp(au.albedo.rgb, float3(0.0f), float3(0.999f));
-    if (dot(w0, float3(1.0f)) < 1e-4f) w0 = float3(0.92f, 0.93f, 0.95f);
+    if (au.ext.meta.x <= 0.5f && (uint(au.mode.y) & 32u) != 0u && dot(w0, float3(1.0f)) < 1e-4f) w0 = float3(0.92f, 0.93f, 0.95f);
     float wM = max(w0.x, max(w0.y, w0.z)), g1 = clamp(au.skyRad.w, -0.95f, 0.98f);
     float sig = c.x, sig_tr = max(sig * (1.0f - wM * g1), 1e-4f);
     float D = min(1.0f / (3.0f * sig_tr), 1.5f * hMin);

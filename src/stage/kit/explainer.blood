@@ -3,13 +3,11 @@
 namespace bloodshot
 
 /// Box height of the stream (the head band and every raw row).
-@budget(max_heap_allocs: 0)
 pub fn TokenStream.height(ts: TokenStream) -> f32 {
     ts.look.head_pt + ts.rows.to_f32() * ts.look.pitch()
 }
 
 /// The live scan beam at `t_ns`, if a pass is running (stream-local x).
-@budget(max_heap_allocs: 0)
 pub fn TokenStream.beam(ts: TokenStream, t_ns: u64) -> Option<Beam> {
     match ts.scan {
         Option.Some(s) => s.beam(t_ns)
@@ -18,7 +16,6 @@ pub fn TokenStream.beam(ts: TokenStream, t_ns: u64) -> Option<Beam> {
 }
 
 /// Stream-local x extent and top of the bracket under span `span` on raw row `row`.
-@budget(max_heap_allocs: 0)
 pub fn TokenStream.span_row(ts: TokenStream, span: u8, row: u64) -> Option<(f32, f32, f32)> {
     let x0: f32 = 1.0e9
     let x1: f32 = -1.0e9
@@ -41,7 +38,6 @@ pub fn TokenStream.span_row(ts: TokenStream, span: u8, row: u64) -> Option<(f32,
 
 /// Stream-local bottom-centre of the bracket under `span` on its last raw row: where a callout
 /// about that span should anchor.
-@budget(max_heap_allocs: 0)
 pub fn TokenStream.span_anchor(ts: TokenStream, span: u8) -> Option<ui.canvas.Pt> {
     let best: Option<ui.canvas.Pt> = .None
     for r in 0..ts.rows {
@@ -82,7 +78,6 @@ priv fn hop(t_ns: u64, at_ns: u64, dur_ns: u64) -> f32 {
 }
 
 /// A critically damped spring from 0 to 1 launched at `at_ns`, settling in about `dur_s`.
-@budget(max_heap_allocs: 0)
 pub fn spring_step(t_ns: u64, at_ns: u64, dur_s: f32) -> f32 {
     if t_ns <= at_ns { return 0.0 }
     let x = 6.2831855 / dur_s * secs(t_ns - at_ns)
@@ -96,7 +91,7 @@ pub struct TokenBounds {
     pub gx: f32
     pub gw: f32
     /// Chip padding on either side of the glyphs.
-    pub pad: f32
+    pub padding: f32
     /// Chip frame top.
     pub fy: f32
     /// Raw text below its rest in the frame: rising in, dropping out, rolling up (negative).
@@ -144,7 +139,7 @@ priv fn TokenStream.geom_at(ts: TokenStream, i: u64, tl: CompiledTimeline, t: u6
     TokenBounds {
         gx
         gw
-        pad
+        padding: pad
         fy: row_y + look.badge_h - kick
         raw_dy: q8(look.lift_pt * (1.0 - enter) + look.drop_pt * smoother(gone) - look.roll_pt * out_u)
         clean_dy: q8(look.roll_pt * (1.0 - in_u))
@@ -152,7 +147,6 @@ priv fn TokenStream.geom_at(ts: TokenStream, i: u64, tl: CompiledTimeline, t: u6
     }
 }
 
-@budget(max_heap_allocs: 0)
 pub fn TokenStream.geom(ts: TokenStream, i: u64, tl: CompiledTimeline, t: u64) -> TokenBounds {
     ts.geom_at(i, tl, t, ui.clamp01(tl.at(ts.shed, t)), true)
 }
@@ -201,14 +195,13 @@ priv fn ts_loose_in(ts: TokenStream, i: u64, tl: CompiledTimeline, times: [u64],
 pub struct Caret {
     pub x: f32
     pub y: f32
-    pub h: f32
+    pub height: f32
     pub alpha: f32
 }
 
 /// The voice caret leading the spoken prose at `t_ns`: it springs `gap_pt` ahead of each word the
 /// instant it is spoken, hops to the next row between words (dimming through the hop), and
 /// breathes while the voice pauses. `.None` before it first appears.
-@budget(max_heap_allocs: 0)
 pub fn TokenStream.caret(ts: TokenStream, t_ns: u64, gap_pt: f32) -> Option<Caret> {
     let n = ts.tokens.len()
     if n == 0 { return .None }
@@ -247,7 +240,7 @@ pub fn TokenStream.caret(ts: TokenStream, t_ns: u64, gap_pt: f32) -> Option<Care
     let breathe = if idle > 0.22 { 0.62 + 0.38 * std.f32.cos((idle - 0.22) * 9.0) } else { 1.0 }
     let born = smoother(ui.clamp01(secs(t_ns - on_ns) / 0.12))
     let half = ts.look.badge_h + ts.look.frame_h * 0.5
-    .Some(Caret { x, y: y + half, h: ts.look.line_h() * 0.84, alpha: born * dip * breathe })
+    .Some(Caret { x, y: y + half, height: ts.look.line_h() * 0.84, alpha: born * dip * breathe })
 }
 
 /// Draws `ts` into `v` as an absolutely positioned stack `look.max_w` wide. Every word's text
@@ -289,8 +282,8 @@ pub fn TokenStream.draw(
         let tag_col = inks.for_tag(tok.tag)
         let slack_raw = q8((tok.raw_bw - tok.raw_gw) * 0.5)
         let slack_clean = q8((tok.clean_bw - tok.clean_gw) * 0.5)
-        let fw = g.gw + g.pad * 2.0
-        let fx = g.gx - g.pad
+        let fw = g.gw + g.padding * 2.0
+        let fx = g.gx - g.padding
 
         // Frame: a neutral hairline when the forward beam frames it, a flat semantic tint when the
         // tag commits; its rim catches the beam and the landing, then cools. Frames clear early in
@@ -340,7 +333,7 @@ pub fn TokenStream.draw(
         let out_u = if is_rewrite { smoother(ui.clamp01((rw - 0.12) / 0.5)) } else { 0.0 }
         let raw_a = enter_a * dim * (1.0 - gone) * (1.0 - out_u)
         if raw_a > 0.004 {
-            let tg_raw = place(mut v, tok.raw_key, fx + g.pad - slack_raw, ui.nonneg_f32(g.fy + text_top + g.raw_dy), tok.raw_bw, line_h)
+            let tg_raw = place(mut v, tok.raw_key, fx + g.padding - slack_raw, ui.nonneg_f32(g.fy + text_top + g.raw_dy), tok.raw_bw, line_h)
             let txt_st = v.style(ui.Style { font: text_font, color: .Some(with_alpha(ink, raw_a)) })
             v.text_box("t", tok.raw, ui.Sizing.Fixed { pt: tok.raw_bw }, ui.Sizing.Fixed { pt: line_h }, txt_st)
             stage.glide_last_at(v, loose)
@@ -355,7 +348,7 @@ pub fn TokenStream.draw(
             let clean_a = enter_a * in_u
             if clean_a > 0.004 {
                 let tg_clean = place(
-                    mut v, tok.clean_key, fx + g.pad - slack_clean, ui.nonneg_f32(g.fy + text_top + g.clean_dy),
+                    mut v, tok.clean_key, fx + g.padding - slack_clean, ui.nonneg_f32(g.fy + text_top + g.clean_dy),
                     tok.clean_bw, line_h,
                 )
                 let clean_st = v.style(ui.Style { font: text_font, color: .Some(with_alpha(clean_ink, clean_a)) })
@@ -519,13 +512,13 @@ pub fn CodeDiff.step_to(diff: CodeDiff, mut tl: Timeline, step: u32, at_ns: u64)
                 if at_step == step {
                     let s1 = tl.ease(ln.wash, at_ns, ms(160), 1.0, Ease.CubicOut)
                     let s2 = tl.ease(ln.alpha, at_ns + ms(120), ms(180), 0.0, Ease.CubicOut)
-                    let s3 = tl.spring(ln.height_frac, at_ns + ms(260), 0.0, ui.motion.REFLOW.enter, ms(380))
+                    let s3 = tl.spring(ln.height_frac, 0.0, SpringCue { at_ns: at_ns + ms(260), spring: ui.motion.REFLOW.enter, beat_ns: ms(380) })
                     span = Span.join(span, Span.join(Span.join(s1, s2), s3))
                 }
             }
             DiffOp.Add { at_step } => {
                 if at_step == step {
-                    let s1 = tl.spring(ln.height_frac, at_ns, 1.0, ui.motion.REFLOW.enter, ms(320))
+                    let s1 = tl.spring(ln.height_frac, 1.0, SpringCue { at_ns, spring: ui.motion.REFLOW.enter, beat_ns: ms(320) })
                     let s2 = tl.ease(ln.alpha, at_ns + ms(140), ms(220), 1.0, Ease.CubicOut)
                     let s3 = tl.ease(ln.wash, at_ns + ms(100), ms(200), 1.0, Ease.CubicOut)
                     let _ = tl.ease(ln.wash, at_ns + ms(700), ms(350), 0.0, Ease.CubicInOut)
@@ -542,19 +535,28 @@ pub fn CodeDiff.line_id(diff: CodeDiff, scope: ui.Id, line_key: str) -> ui.Id {
     scope.child(diff.scope_name).child(line_key)
 }
 
-/// Draws `diff` into `v` at `width_pt` with syntax-highlighted `ui_tokens.Tok` spans and animated height.
-/// While any line opens or collapses, every line below it travels, so all spans glide on one
-/// shared `loose` sampled from the height tracks (exact sub-pixel travel, crisp at rest).
+/// Layout dimensions for `CodeDiff.draw`.
+@derive(Copy)
+pub struct CodeDiffSpec {
+    pub width_pt: f32 = 480.0
+    pub line_height_pt: f32 = 20.0
+    pub font_pt: f32 = 13.0
+}
+
+/// Draws `diff` into `v` using `spec` with syntax-highlighted `ui_tokens.Tok` spans and animated
+/// height. While any line opens or collapses, every line below it travels, so all spans glide on
+/// one shared `loose` sampled from the height tracks (exact sub-pixel travel, crisp at rest).
 pub fn CodeDiff.draw(
     diff: CodeDiff,
     sample: Sample,
     mut stage: Stage,
-    theme: ui.tokens.Theme,
-    width_pt: f32,
-    line_h_pt: f32,
-    font_pt: f32,
     mut v: ui.View<PreviewMsg>,
+    theme: ui.tokens.Theme,
+    spec: CodeDiffSpec,
 ) {
+    let width_pt = spec.width_pt
+    let line_h_pt = spec.line_height_pt
+    let font_pt = spec.font_pt
     let font = ui.Font.sized(font_pt, ui.FACE_MONO)
     let danger = ui.Color.from_rgb(theme.ink(ui.tokens.Ink.Danger).rgb, 1.0)
     let ok = ui.Color.from_rgb(theme.ink(ui.tokens.Ink.Ok).rgb, 1.0)

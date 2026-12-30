@@ -109,6 +109,8 @@ priv struct WheelRuntime {
 priv struct VehicleState {
     priv rig: VehicleRig
     priv runtime: Vec<WheelRuntime>
+    priv prev_brake: f32 = 0.0
+    priv prev_handbrake: f32 = 0.0
 }
 
 @derive(Copy)
@@ -169,6 +171,8 @@ priv fn cast_wheel(
     down: V3,
     rest_len: f32,
     radius: f32,
+    mut bvh_stack: Vec<u32>,
+    mut tri_hits: Vec<u32>,
 ) -> WheelHit {
     // Start slightly above the mount so a deeply compressed wheel never begins inside a ramp/roof.
     let margin = std.num.max<f32>(radius * 0.45f32, 0.12f32)
@@ -208,7 +212,7 @@ priv fn cast_wheel(
 
     // 3. Static triangle meshes (ramps, curbs, barriers).
     for i in 0..world.trimeshes.len() {
-        if sphere_cast_trimesh(origin, down, max_dist, radius, world.trimeshes[i]) is .Some((t, pt, n)) {
+        if sphere_cast_trimesh(origin, down, max_dist, radius, world.trimeshes[i], mut bvh_stack, mut tri_hits) is .Some((t, pt, n)) {
             if t < best.length && down.dot(n) < -0.05f32 {
                 best = WheelHit {
                     hit: true
@@ -261,7 +265,7 @@ priv fn cast_wheel(
     best
 }
 
-priv fn step_vehicles(mut world: RigidWorld, dt: f32) {
+priv fn step_vehicles(mut world: RigidWorld, dt: f32, mut sc: RigidScratch) {
     let nv = world.vehicles.len()
     if nv == 0 { return }
     let t = world.time
@@ -269,9 +273,19 @@ priv fn step_vehicles(mut world: RigidWorld, dt: f32) {
         let ci = world.vehicles[vi].rig.chassis.to_u64()
         if ci >= world.bodies.len() || world.bodies[ci].is_static { continue }
         let inp = sample_vehicle_input(world.vehicles[vi].rig, t)
-        let active_input = std.f32.abs(inp.throttle) > 1.0e-3f32 || std.f32.abs(inp.steer_rad) > 1.0e-3f32
+        // Latch brake/handbrake with a deadband so applying, releasing, or
+        // slowly ramping wakes a sleeping chassis while a held park brake can rest.
+        let brake_changed = std.f32.abs(inp.brake - world.vehicles[vi].prev_brake) > 1.0e-3f32 ||
+            std.f32.abs(inp.handbrake - world.vehicles[vi].prev_handbrake) > 1.0e-3f32
+        if brake_changed {
+            world.vehicles[vi].prev_brake = inp.brake
+            world.vehicles[vi].prev_handbrake = inp.handbrake
+        }
+        let active_input = std.f32.abs(inp.throttle) > 1.0e-3f32 ||
+            std.f32.abs(inp.steer_rad) > 1.0e-3f32 ||
+            brake_changed
         if active_input {
-            world.bodies[ci].sleeping = false
+            enqueue_body_wake(mut world.bodies, mut sc.wake_queue, ci.to_u32())
             world.bodies[ci].sleep_timer = 0.0f32
         }
         let nw = world.vehicles[vi].rig.wheels.len()
@@ -280,9 +294,10 @@ priv fn step_vehicles(mut world: RigidWorld, dt: f32) {
         let c_id = world.vehicles[vi].rig.chassis
 
         // Pass 1: cast all wheels and collect compressions (needed for anti-roll bar).
-        let hits = Vec.with_capacity<WheelHit>(nw)
-        let comps = Vec.filled<f32>(nw, 0.0f32)
-        let downs = Vec.with_capacity<V3>(nw)
+        sc.wheel_hits.clear()
+        sc.wheel_comps.clear()
+        sc.wheel_downs.clear()
+        for _ in 0..nw { sc.wheel_comps.push(0.0f32) }
         let driven_count: u64 = 0
         for wi in 0..nw {
             let ws = world.vehicles[vi].rig.wheels[wi].clone()
@@ -292,18 +307,18 @@ priv fn step_vehicles(mut world: RigidWorld, dt: f32) {
             })
             world.vehicles[vi].runtime[wi].detached = is_det
             let down = vector_unit_or(c_rot.rotate(ws.down_local), v3(0.0, -1.0, 0.0))
-            downs.push(down)
+            sc.wheel_downs.push(down)
             if is_det {
-                hits.push(WheelHit {})
+                sc.wheel_hits.push(WheelHit {})
                 continue
             }
             if ws.driven { driven_count += 1 }
             let mount = c_pos.add(c_rot.rotate(ws.mount_local))
-            let hit = cast_wheel(world, c_id, mount, down, ws.rest_length, ws.radius)
+            let hit = cast_wheel(world, c_id, mount, down, ws.rest_length, ws.radius, mut sc.bvh_stack, mut sc.tri_hits)
             if hit.hit {
-                comps[wi] = std.num.max<f32>(ws.rest_length - hit.length, 0.0f32)
+                sc.wheel_comps[wi] = std.num.max<f32>(ws.rest_length - hit.length, 0.0f32)
             }
-            hits.push(hit)
+            sc.wheel_hits.push(hit)
         }
 
         let drive_per_wheel = if driven_count > 0 {
@@ -317,7 +332,7 @@ priv fn step_vehicles(mut world: RigidWorld, dt: f32) {
         for wi in 0..nw {
             let ws = world.vehicles[vi].rig.wheels[wi].clone()
             let steer = if ws.steerable { inp.steer_rad } else { 0.0f32 }
-            let down = downs[wi]
+            let down = sc.wheel_downs[wi]
             let up = down.mul(-1.0f32)
             let fwd_base = vector_unit_or(c_rot.rotate(ws.forward_local), v3(0.0, 0.0, 1.0))
             let fwd_steer = RigidQuat.from_axis_angle(up, steer).rotate(fwd_base)
@@ -344,7 +359,7 @@ priv fn step_vehicles(mut world: RigidWorld, dt: f32) {
                 1.0f32,
             )
             let t_brake = brake_frac * max_brake
-            let hit = hits[wi]
+            let hit = sc.wheel_hits[wi]
 
             if !hit.hit {
                 // Airborne wheel: spin freely under drive/brake torque.
@@ -371,13 +386,13 @@ priv fn step_vehicles(mut world: RigidWorld, dt: f32) {
                 continue
             }
 
-            let comp = comps[wi]
+            let comp = sc.wheel_comps[wi]
             let prev_c = world.vehicles[vi].runtime[wi].prev_compression
             let c_vel = clamp_f32((comp - prev_c) / dt, -25.0f32, 25.0f32)
             let f_spring = ws.spring_k * comp + ws.progressive_k * comp * comp * comp
             let f_damp = (if c_vel >= 0.0f32 { ws.damper_bump } else { ws.damper_rebound }) * c_vel
             let f_arb = match ws.anti_roll_pair {
-                .Some(pi) => if pi.to_u64() < nw { ws.anti_roll_k * (comp - comps[pi.to_u64()]) } else { 0.0f32 }
+                .Some(pi) => if pi.to_u64() < nw { ws.anti_roll_k * (comp - sc.wheel_comps[pi.to_u64()]) } else { 0.0f32 }
                 .None => 0.0f32
             }
             let stop_start = ws.max_compression * 0.85f32
@@ -474,7 +489,7 @@ priv fn step_vehicles(mut world: RigidWorld, dt: f32) {
                     .Some(bi) => {
                         let k = bi.to_u64()
                         if !world.bodies[k].is_static {
-                            world.bodies[k].sleeping = false
+                            enqueue_body_wake(mut world.bodies, mut sc.wake_queue, bi)
                             world.bodies[k].sleep_timer = 0.0f32
                         }
                         hit.point.sub(world.bodies[k].pos)

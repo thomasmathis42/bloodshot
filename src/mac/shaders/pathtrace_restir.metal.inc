@@ -7,15 +7,35 @@ struct Direct {
     float distance;
     int star;
     uint ignore;
+    bool alone; // a point or a parallel beam, which no bounce can find
+    float mis_w, diff_w;
+    uint group;
 };
+// A scattering event in a Medium3D takes the place of a surface: no cosine,
+// no horizon, a forward lobe and an optional backward one.
+struct PhaseLobe { float3 d; float g, back, share, footprint; bool sealed; };
+float phase_value(PhaseLobe m,float3 l) {
+    float mu=dot(m.d,l), f=phase_hg(mu,m.g);
+    return m.share>0 ? mix(f,phase_hg(mu,-m.back),m.share) : f;
+}
+bool receives(PhaseLobe,float3) { return true; }
+float3 light_origin(PhaseLobe,float3 p,float3) { return p; }
+float3 light_tree_normal(PhaseLobe) { return float3(0); }
+float3 probe_normal(Lobes m) { return m.frame.n; }
+float3 probe_normal(PhaseLobe) { return float3(0); }
+Response evaluate(PhaseLobe m,float3,float3 l) {
+    float f=phase_value(m,l);
+    return Response{float3(f),float3(0),f};
+}
+template <typename Receiver>
 Direct proposal(device const Object *objects,device const MapBank &bank,constant Camera &cam,
-                Dome env,device const float *cdf,float3 pos,float3 v,Lobes m,float3 u,bool last) {
+                Dome env,device const float *cdf,float3 pos,float3 v,Receiver m,float3 u,bool last) {
     Direct dark={Response{float3(0),float3(0),0},float3(0),0,-1,0};
     float3 l,flux;
     float pl,dist;
     float specularScale=1;
     int star=-1;
-    uint ignore=0;
+    uint ignore=0, group=0;
     if (has_dome && u.z<cam.env.w) {
         flux=env_sample(env,cdf,cam,u.xy,l,pl);
         dist=1e5f;
@@ -23,15 +43,26 @@ Direct proposal(device const Object *objects,device const MapBank &bank,constant
         float rest=1-cam.env.w;
         if (cam.limits.y==0 || rest<=0) return dark;
         float pick=(u.z-cam.env.w)/rest;
-        uint lo=0, hi=uint(cam.limits.y)-1;
-        while (lo<hi) {
-            uint mid=(lo+hi)>>1;
-            if (pick>=objects[mid].nz.w) lo=mid+1;
-            else hi=mid;
+        uint j=0;
+        float p_sel=0;
+        uint lightCount=uint(cam.limits.y);
+        if (use_light_tree(bank)) {
+            if (!light_tree_sample(bank,objects,pos,light_tree_normal(m),pick,j,p_sel)) return dark;
+        } else if (lightCount>1u && lightCount<=kSmallLightPickMax) {
+            if (!small_light_sample(objects,lightCount,pos,light_tree_normal(m),pick,j,p_sel)) return dark;
+        } else {
+            uint lo=0, hi=lightCount-1;
+            while (lo<hi) {
+                uint mid=(lo+hi)>>1;
+                if (pick>=objects[mid].nz.w) lo=mid+1;
+                else hi=mid;
+            }
+            j=lo;
+            p_sel=objects[j].ny.w;
         }
-        uint j=lo;
         if (j+1==uint(cam.tuning.w)) return dark;
         device const Object &lamp=objects[j];
+        group=object_light_group(lamp);
         if (has_stars && lamp.finish.w==4) {
             float3 to=lamp.origin.xyz-pos;
             float d2=dot(to,to);
@@ -42,7 +73,7 @@ Direct proposal(device const Object *objects,device const MapBank &bank,constant
             if (last) solid=min(solid,2*pi*lamp.lamp.w);
             l=cone_direction(to*rsqrt(d2),solid/(2*pi),u.xy);
             if (!receives(m,l)) return dark;
-            pl=lamp.ny.w/solid;
+            pl=p_sel/solid;
             float z=dot(l,to);
             dist=z-sqrt(max(0.f,z*z-d2+sq(lamp.x.x)));
             flux=stellar_flux(lamp,normalize(l*dist-to),l);
@@ -61,7 +92,7 @@ Direct proposal(device const Object *objects,device const MapBank &bank,constant
             }
             flux=point_flux(lamp,-l,d2,bank)*gain;
             specularScale=lamp.lamp.w;
-            pl=lamp.ny.w;
+            pl=p_sel;
             ignore=uint(lamp.cone.w);
             last=true; // A point has no competing BSDF sample.
         } else if (lamp.finish.w==6) {
@@ -69,12 +100,12 @@ Direct proposal(device const Object *objects,device const MapBank &bank,constant
             l=cone_direction(-lamp.z.xyz,height,u.xy);
             dist=1e5f;
             if (height<=0) {
-                pl=lamp.ny.w;
+                pl=p_sel;
                 flux=lamp.emit.rgb;
                 last=true;
             }
             else {
-                pl=lamp.ny.w/(2*pi*height);
+                pl=p_sel/(2*pi*height);
                 flux=lamp.emit.rgb/(pi*height*(1+lamp.cone.x));
             }
         } else {
@@ -87,20 +118,29 @@ Direct proposal(device const Object *objects,device const MapBank &bank,constant
             l=delta/dist;
             if (!receives(m,l)) return dark;
             flux=emitted(lamp,point,-l,bank,m.footprint/dist);
-            pl=light_pdf(lamp,point,l,d2);
+            pl=light_pdf_with_pmf(lamp,point,l,d2,p_sel);
             specularScale=lamp_specular_scale(lamp);
+            ignore=lamp_ignore(lamp);
             if (lamp_is_hidden_field(lamp)) last=true; // no competing aperture
         }
     }
     if (pl<=0 || !receives(m,l) || peak(flux)<=0) return dark;
     Response f=evaluate(m,v,l);
     f.gloss*=specularScale;
-    float3 scale=flux*((last ? 1.f : mis(pl,f.pdf))/pl);
+    float w=last ? 1.f : mis(pl,f.pdf);
+    float dw=w;
+    float3 scale=flux*(w/pl);
     // The volume includes visible sky and indirect diffuse, but explicit
     // finite emitters still need a local shadow. Only GGX continues here.
     float3 diffuse=f.diffuse*scale;
-    if (probe_grid(cam)) diffuse=u.z<cam.env.w ? float3(0) : f.diffuse*flux/pl;
-    return Direct{Response{diffuse,f.gloss*scale,pl},l,dist,star,ignore};
+    if (probe_grid(cam)) {
+        float pw=probe_weight(cam,pos,probe_normal(m));
+        if (pw>0.f) {
+            diffuse=u.z<cam.env.w ? diffuse*(1.f-pw) : mix(diffuse,f.diffuse*flux/pl,pw);
+            if (u.z>=cam.env.w) dw=mix(w,1.f,pw);
+        }
+    }
+    return Direct{Response{diffuse,f.gloss*scale,pl},l,dist,star,ignore,last,w,dw,group};
 }
 
 float target(Direct d) {
@@ -112,11 +152,15 @@ float target(Direct d) {
 // Metal may return either closest triangle after rebuilding the BVH. Enumerate
 // that depth without committing a hit (which could prune the other candidate).
 // The narrow ray interval limits traversal only: never merge distinct depths.
-intersection_result<triangle_data,instancing> guide_hit(Pinhole scene,
+auto guide_hit(Pinhole scene,
         device const Object *objects, float3 eye, float3 d, bool temporal, uint mask) {
-    intersector<triangle_data,instancing> test;
+    PinholeQuery test;
     test.assume_geometry_type(geometry_type::triangle);
     auto hit=visible_hit(test,ray(eye,d,0.f,INFINITY),scene,mask,.5f);
+#if MOVING == 2
+    (void)objects; (void)temporal;
+    return hit;
+#else
     if (!temporal || hit.type==intersection_type::none) return hit;
     intersection_params params;
     params.assume_geometry_type(geometry_type::triangle);
@@ -135,6 +179,7 @@ intersection_result<triangle_data,instancing> guide_hit(Pinhole scene,
         hit.triangle_barycentric_coord=q.get_candidate_triangle_barycentric_coord();
     }
     return hit;
+#endif
 }
 
 // A reflection sees the common set and only its owner's private cards.
@@ -192,7 +237,7 @@ VirtualGuide virtual_guide(Pinhole scene,device const Object *objects,
             d=reflect(d,n);
             mask=reflected_visibility(o);
         }
-        p=ray_origin(p,dot(n,d)<0 ? -s.geometric : s.geometric);
+        p=ray_origin_err(p,dot(n,d)<0 ? -s.geometric : s.geometric,s.err);
         auto hit=guide_hit(scene,objects,p,d,true,mask);
         if (hit.type==intersection_type::none) {
             // At infinity only rotation matters. Reserve a distinct key and
@@ -210,6 +255,14 @@ VirtualGuide virtual_guide(Pinhole scene,device const Object *objects,
         float2 bc=hit.triangle_barycentric_coord;
         if (target.medium.w<=1 || target.lamp.w<=.5f) {
             float3 a=mesh[tri[0]].p, b=mesh[tri[1]].p, c=mesh[tri[2]].p;
+#if MOVING == 2
+            if (target.span.y & kBsTwoPoses) {
+                device const Vertex *end=mesh+(target.span.y & kBsCountMask);
+                a=mix(a,float3(end[tri[0]].p),.5f);
+                b=mix(b,float3(end[tri[1]].p),.5f);
+                c=mix(c,float3(end[tri[2]].p),.5f);
+            }
+#endif
             uint identity=hash32(key^hash32(target.label.x)^target.label.y);
             uint tag=(identity&0xffffffu) | (uint(255*confidence)<<24);
             uint id=target.label.x | (glass ? 0x80000000u : 0u);
@@ -235,12 +288,16 @@ uint2 gradient_pixel(uint2 cell,uint tick,uint2 size) {
     return min(size-1,3u*cell+gradient_offset(tick));
 }
 bool gradient_visible(Pinhole scene,float3 p,float3 l,float dist,int star) {
-    intersector<triangle_data,instancing> query;
+    PinholeQuery query;
     query.assume_geometry_type(geometry_type::triangle);
     query.accept_any_intersection(!has_alpha && star<0);
-    auto hit=visible_hit(query,ray(p,l,0.f,star<0 ? before_light(dist) : INFINITY),scene,2u,.5f);
-    return star<0 ? hit.type==intersection_type::none :
-           hit.type!=intersection_type::none && hit.instance_id==uint(star);
+    auto hit=visible_hit(query,ray(p,l,0.f,star<0 ? before_light(dist) : INFINITY),scene,2u,.5f,star<0);
+    if (star<0) return !confirm_any_hit(query,ray(p,l,0.f,before_light(dist)),scene,2u,.5f,hit);
+    if (hit.type==intersection_type::triangle &&
+        tri_hit_behind(scene.objects[hit.instance_id],scene.coverage.vertices,
+                       scene.coverage.indices,hit.primitive_id,p,l,.5f))
+        hit=forward_visible_hit(query,ray(p,l,0.f,INFINITY),scene,2u,.5f);
+    return hit.type!=intersection_type::none && hit.instance_id==uint(star);
 }
 float direct_gradient(Pinhole scene,device const Object *objects,
                       device const MapBank &bank,constant Camera &cam,Dome env,device const float *cdf,
@@ -262,7 +319,7 @@ float direct_gradient(Pinhole scene,device const Object *objects,
 }
 // Independent per-pixel streams. The floor on the target preserves support
 // across grazing horizons. W=sum(target)/(candidateCount*selectedTarget).
-kernel void seed_di(instance_acceleration_structure tree [[buffer(0)]],device const Vertex *vertices [[buffer(1)]],
+kernel void seed_di(PinholeTree tree [[buffer(0)]],device const Vertex *vertices [[buffer(1)]],
                     device const uint *indices [[buffer(2)]],device const Object *objects [[buffer(3)]],
                     constant Camera &cam [[buffer(4)]],device const MapBank &bank [[buffer(6)]],
                     device const float *cdf [[buffer(9)]],Dome env [[texture(6)]],
@@ -283,8 +340,8 @@ kernel void seed_di(instance_acceleration_structure tree [[buffer(0)]],device co
     float3 d=normalize(film_axis(lens,float2(pixel)+.5f,size));
     uint2 cell=pixel/3u;
     uint frame=uint(cam.temporal.x);
-    bool predict=cam.temporal.y>0 && all(pixel==gradient_pixel(cell,frame,uint2(size)));
-    bool revisit=cam.temporal.y>0 && all(pixel==gradient_pixel(cell,frame-1u,uint2(size)));
+    bool predict=cam.temporal.y>0 && cam.temporal.w>=0 && all(pixel==gradient_pixel(cell,frame,uint2(size)));
+    bool revisit=cam.temporal.y>0 && cam.temporal.w>=0 && all(pixel==gradient_pixel(cell,frame-1u,uint2(size)));
     Pinhole scene={tree,objects,{vertices,indices,&bank,seed}};
     auto hit=guide_hit(scene,objects,lens.eye,d,cam.temporal.y>0,1u);
     if (hit.type==intersection_type::none) {
@@ -312,8 +369,23 @@ kernel void seed_di(instance_acceleration_structure tree [[buffer(0)]],device co
     if (cam.temporal.y>0) {
         // A pinhole hit at the pixel centre and middle of the shutter, not
         // the average of two unrelated surfaces across a silhouette.
-        float3 a=mesh[tri[0]].p, b=mesh[tri[1]].p, c=mesh[tri[2]].p;
-        anchor.write(float4(a+(b-a)*bc.x+(c-a)*bc.y,hit.instance_id+1),pixel);
+        if (cam.temporal.w<0.f) {
+            // Deforming symmetric merge: store exact (primitive_id, barycentrics)
+            // as non-subnormal IEEE-754 floats; pack_merge_deform unpacks rigid hits.
+            float prim=hit.primitive_id<(1u<<24) ? float(hit.primitive_id) : -1.f;
+            anchor.write(float4(prim,bc.x,bc.y,float(hit.instance_id+1)),pixel);
+        } else {
+            float3 a=mesh[tri[0]].p, b=mesh[tri[1]].p, c=mesh[tri[2]].p;
+#if MOVING == 2
+            if (o.span.y & kBsTwoPoses) {
+                device const Vertex *end=mesh+(o.span.y & kBsCountMask);
+                a=mix(a,float3(end[tri[0]].p),.5f);
+                b=mix(b,float3(end[tri[1]].p),.5f);
+                c=mix(c,float3(end[tri[2]].p),.5f);
+            }
+#endif
+            anchor.write(float4(a+(b-a)*bc.x+(c-a)*bc.y,hit.instance_id+1),pixel);
+        }
         VirtualGuide path=virtual_guide(scene,objects,vertices,indices,bank,cam,hit.instance_id,
                                         surf,lens.eye+d*hit.distance,d,2*lens.slope/size.y,hit.distance);
         endpoint.write(float4(path.point,path.distance),pixel);
@@ -337,9 +409,9 @@ kernel void seed_di(instance_acceleration_structure tree [[buffer(0)]],device co
         else surf.coatFrame=surf.frame;
     }
     Lobes m=finish(surf,o,-d,bank);
-    if (cam.grid.w>0 && m.ps>0) m.ps=1-m.pc;
     float3 rawPos=hit.type==intersection_type::triangle ? triangle_hit_pos(o,mesh,tri,bc,.5f) : lens.eye+d*hit.distance;
-    float3 pos=is_fiber(m) ? rawPos : ray_origin(rawPos,surf.geometric);
+    if (cam.grid.w>0 && m.ps>0) m.ps=mix(m.ps,1-m.pc,probe_weight(cam,rawPos,surf.frame.n));
+    float3 pos=is_fiber(m) ? rawPos : ray_origin_err(rawPos,surf.geometric,surf.err);
     uint probeKey=hash32(o.label.x^o.label.y);
     uint current=hash32(frame^probeKey), previous=hash32((frame-1u)^probeKey);
     if (predict) reference.write(float4(direct_gradient(scene,objects,bank,cam,env,cdf,pos,-d,m,current)),cell);
@@ -382,9 +454,11 @@ float thermal_cone(Lobes m,float3 v,float3 l) {
 // query keeps each intervening branch and both sides of a pane.
 Response fire_sample(World scene,device const Object *objects,device const MapBank &bank,
                         constant Camera &cam,ThermalGrid hot,constant CryoSet &cold,device const CoalLight *lights,
-                        float3 pos,float3 v,Lobes m,float3 u,float time,uint2 seed,bool last) {
+                        float3 pos,float3 v,Lobes m,float3 u,float time,uint2 seed,bool last,
+                        constant float4 *excl=nullptr,uint exclCount=0u,bool staticVol=false,uint countHint=0u,float shadowDens=1.f) {
     Response none={float3(0),float3(0),0};
-    CoalLight glow=coal_pick(lights,coal_count(hot),u.x);
+    uint nCoal=countHint>0u ? countHint : coal_count(hot);
+    CoalLight glow=coal_pick_ris(lights,nCoal,pos,u.x,hash32(seed.x^0x51f2b3c7u)^seed.y);
     if (peak(glow.power.xyz)<=0) return none;
     float3 offset=glow.center.xyz-pos;
     float radius2=glow.center.w;
@@ -402,7 +476,7 @@ Response fire_sample(World scene,device const Object *objects,device const MapBa
     float3 filter=visibility(scene,objects,bank,start,l,d,time,fiber_exit(scene,objects,m,start,l,d,time,2u),0u,
         has_glass && has_filter && spatial_filter(cam) && winsorize(cam) && !has_dispersion && !has_photons && uint(cam.quality.y)>=4u);
     if (peak(filter)<=0) return none;
-    float through=thermal_shadow_all(bank,hot,cam,start,l,d,time,uniform01(seed.x));
+    float through=thermal_shadow_all(bank,hot,cam,start,l,d,time,uniform01(seed.x),excl,exclCount,staticVol,shadowDens);
     if (has_cryo) through*=exp(-cryo_tau(cold,start,l,d));
     float3 flux=filter*glow.power.xyz*through*transmittance(cam,start,l,d,seed)/(d2+radius2);
     Response f=evaluate(m,v,l);
@@ -414,25 +488,93 @@ Response fire_sample(World scene,device const Object *objects,device const MapBa
 // inverse PDF. A common random rotation preserves each marginal.
 Response fire_incident(World scene,device const Object *objects,device const MapBank &bank,
                         constant Camera &cam,ThermalGrid hot,constant CryoSet &cold,device const CoalLight *lights,
-                        float3 pos,float3 v,Lobes m,float3 u,float time,uint2 seed,bool last,uint strata) {
+                        float3 pos,float3 v,Lobes m,float3 u,float time,uint2 seed,bool last,uint strata,
+                        constant float4 *excl=nullptr,uint exclCount=0u,bool staticVol=false,float shadowDens=1.f) {
     Response sum={float3(0),float3(0),0};
     uint count=max(strata,1u);
     [[unroll(1)]] for (uint j=0;j<count;++j) {
         float3 s=float3((u.x+float(j))/float(count),fract(u.yz+float(j)*float2(.618034f,.414214f)));
-        Response f=fire_sample(scene,objects,bank,cam,hot,cold,lights,pos,v,m,s,time,seed+17u*j,last);
+        Response f=fire_sample(scene,objects,bank,cam,hot,cold,lights,pos,v,m,s,time,seed+17u*j,last,excl,exclCount,staticVol,0u,shadowDens);
         sum.diffuse+=f.diffuse;
         sum.gloss+=f.gloss;
     }
     return Response{sum.diffuse/float(count),sum.gloss/float(count),0};
 }
 
+// Unbiased multi-plume importance sampling (Conty Estevez & Kulla 2018):
+// weight each emitting plume by total_power / (dist2_to_active_box + r^2)
+// and stratify all primary-hit strata across the combined plume CDF.
+Response fire_incident_multi(World scene,device const Object *objects,device const MapBank &bank,
+                             constant Camera &cam,device const PlumeTable *pt,uint pc,constant CryoSet &cold,
+                             float3 pos,float3 v,Lobes m,float3 u,float time,uint2 seed,bool last,bool primary,
+                             constant float4 *excl,uint exclCount) {
+    Response sum={float3(0),float3(0),0};
+    device const CoalLight *base=reinterpret_cast<device const CoalLight *>(bank.plumeEmbers);
+    float cdf[kPlumeMax];
+    uint idx[kPlumeMax];
+    uint nAct=0u;
+    float sumW=0.f;
+    bool anyComb=false;
+    for (uint pi=0u;pi<pc;++pi) {
+        device const PlumeGpuDesc &pd=pt->slot[pi];
+        if ((pd.meta.x & kPlumeFlagEmbers)==0u || pd.meta.z==0u) continue;
+        float lScale=((uint(pd.mode.y)&32u)==0u) ? pd.ext.look4.y : 1.f;
+        float power=base[pd.meta.y+pd.meta.z-1u].power.w;
+        if (lScale!=1.f) power*=lScale;
+        if (!(power>0.f)) continue;
+        float3 bc=pd.activeCenter.w>0.5f ? pd.activeCenter.xyz : pd.center.xyz;
+        float3 be=pd.activeCenter.w>0.5f ? pd.activeExtent.xyz : pd.extent.xyz;
+        float3 dBox=max(abs(pos-bc)-be,float3(0.f));
+        float r2=max(dot(be,be)*(1.f/3.f),1e-4f);
+        float w=min(power/(dot(dBox,dBox)+r2),1e35f);
+        float next=sumW+w;
+        if (next>sumW) {
+            idx[nAct]=pi;
+            cdf[nAct]=next;
+            sumW=next;
+            ++nAct;
+            if ((uint(pd.mode.y)&2048u)!=0u) anyComb=true;
+        }
+    }
+    if (nAct==0u || !(sumW>0.f)) return sum;
+    uint count=(anyComb && primary) ? 4u : 1u;
+    [[unroll(1)]] for (uint j=0u;j<count;++j) {
+        float uj=min((u.x+float(j))/float(count),0.99999994f);
+        float target=uj*sumW;
+        uint a=0u;
+        while (a+1u<nAct && cdf[a]<=target) ++a;
+        float prev=a>0u ? cdf[a-1u] : 0.f;
+        float span=cdf[a]-prev;
+        float uLocal=(span>1e-3f*sumW) ? clamp((target-prev)/span,0.f,0.99999994f)
+                                       : uniform01(hash32(seed.x^0x85ebca6bu^(j*2654435761u)));
+        uint pi=idx[a];
+        device const PlumeGpuDesc &pd=pt->slot[pi];
+        float3 s=float3(uLocal,fract(u.yz+float(j)*float2(.618034f,.414214f)));
+        Response f=fire_sample(scene,objects,bank,cam,bank.plumeTex[pi*kPlumeTexPerSlot],cold,
+                               base+pd.meta.y,pos,v,m,s,time,seed+17u*j,last,excl,exclCount,false,pd.meta.z);
+        float lScale=((uint(pd.mode.y)&32u)==0u) ? pd.ext.look4.y : 1.f;
+        float invPmf=sumW/span;
+        if (lScale!=1.f) invPmf*=lScale;
+        sum.diffuse+=f.diffuse*invPmf;
+        sum.gloss+=f.gloss*invPmf;
+    }
+    return Response{sum.diffuse/float(count),sum.gloss/float(count),0};
+}
+
 #endif
+// Behind a spatial filter a path keeps its light-sampling weight across clear glass, so the shadow
+// ray it is weighed against has to cross that glass too.
+bool clear_shadows(constant Camera &cam) {
+    return has_glass && has_filter && spatial_filter(cam) && winsorize(cam) && !has_dispersion && !has_photons &&
+           uint(cam.quality.y)>=4u;
+}
 Response direct_light(World scene,device const Object *objects,device const MapBank &bank,
                       constant Camera &cam,Dome env,device const float *cdf,float3 pos,float3 v,
                       Lobes m,float3 random,bool last,float time,uint2 p,uint seed,uint2 airKey,float depth,
-                      texture2d<float,access::read> samples,texture2d<half,access::read> guides
+                      texture2d<float,access::read> samples,texture2d<half,access::read> guides,
+                      thread uint &outGroup
 #if !BS_SURFACE_ONLY
-                      ,ThermalGrid hot,constant CryoSet &cold
+                      ,ThermalGrid hot,constant CryoSet &cold,constant float4 *excl=nullptr,uint exclCount=0u,bool staticVol=false,float shadowDens=1.f
 #endif
                       ) {
     Direct pick;
@@ -475,25 +617,23 @@ Response direct_light(World scene,device const Object *objects,device const MapB
     pos=light_origin(m,pos,pick.dir);
     float3 bundle=1;
     float first=fiber_bundle_exit(scene,objects,m,pos,pick.dir,pick.distance,time,2u,bundle);
-    float corona=1;
-    if (pick.star>=0) {
-        Query test;
-        test.assume_geometry_type(geometry_type::triangle);
-        auto hit=visible_hit(test,ray(pos,pick.dir,first,INFINITY),scene,2u,time);
-        if (hit.type==intersection_type::none || hit.instance_id!=uint(pick.star)) return none;
-#if SPECIALIZE
-        if (has_spheres && sphere_occluded(scene.spheres,ray(pos,pick.dir,first,hit.distance),2u,time)) return none;
-#endif
-        corona=photosphere_T(objects[pick.star],cam,pos,pick.dir,hit.distance,airKey+4);
-    }
-    float3 filter=pick.star>=0 ? float3(1) : visibility(scene,objects,bank,pos,pick.dir,pick.distance,time,first,pick.ignore,
-        has_glass && has_filter && spatial_filter(cam) && winsorize(cam) && !has_dispersion && !has_photons && uint(cam.quality.y)>=4u);
+    bool skipped=false;
+    float starDist=pick.distance;
+    float3 filter=visibility_skipped(scene,objects,bank,pos,pick.dir,pick.distance,time,first,pick.ignore,
+                                     clear_shadows(cam),has_stars ? pick.star : -1,skipped,starDist);
     if (peak(filter)==0) return none;
+    float corona=(has_stars && pick.star>=0) ? photosphere_T(objects[pick.star],cam,pos,pick.dir,starDist,airKey+4) : 1.f;
+    // A BSDF continuation ray stops on an ignored shadow_group occluder, so NEE owns the full weight.
+    if (skipped && !pick.alone) {
+        if (pick.diff_w>1e-12f) pick.f.diffuse/=pick.diff_w;
+        if (pick.mis_w>1e-12f) pick.f.gloss/=pick.mis_w;
+    }
 #if !BS_SURFACE_ONLY
     if (has_thermal && !is_null_texture(hot))
-        filter*=thermal_shadow_all(bank,hot,cam,pos,pick.dir,pick.distance,time,uniform01(airKey.x^0x13af7u));
+        filter*=thermal_shadow_all(bank,hot,cam,pos,pick.dir,pick.distance,time,uniform01(airKey.x^0x13af7u),excl,exclCount,staticVol,shadowDens);
     if (has_cryo) filter*=exp(-cryo_tau(cold,pos,pick.dir,pick.distance));
 #endif
+    if (write_light_groups) outGroup=pick.group;
     float3 scale=filter*bundle*((W*corona)*transmittance(cam,pos,pick.dir,pick.distance,airKey));
     return Response{pick.f.diffuse*scale,pick.f.gloss*scale,pick.f.pdf};
 }

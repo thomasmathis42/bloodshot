@@ -54,6 +54,12 @@ Response solar(World scene,device const Object *objects,device const MapBank &ba
     return Response{E*a.diffuse,E*a.gloss,0};
 }
 
+#if !BS_SURFACE_ONLY
+// Defined in pathtrace_msl_transport_volume.metal.inc, concatenated after probes.
+inline MediumStack init_null_media(device const Object *objects, device const MapBank &bank,
+                                   float3 origin, uint mask, float time);
+#endif
+
 kernel void bake_probes(Tree tree [[buffer(0)]],device const Vertex *vertices [[buffer(1)]],
                        device const uint *indices [[buffer(2)]],device const Object *objects [[buffer(3)]],
                        constant Camera &cam [[buffer(4)]],device const MapBank &bank [[buffer(6)]],
@@ -78,7 +84,7 @@ kernel void bake_probes(Tree tree [[buffer(0)]],device const Vertex *vertices [[
         uint2 stream=uint2(seed,hash32(2*id+(k>>5)));
         float time=uniform01(seed);
         World scene={tree,objects,{vertices,indices,&bank,seed}};
-        auto hit=visible_hit(test,ray(origin,d,0.f,INFINITY),scene,7u,time);
+        auto hit=forward_visible_hit(test,ray(origin,d,0.f,INFINITY),scene,7u,time);
         float3 L=0;
         float dist=limit;
         if (hit.type==intersection_type::none) {
@@ -98,7 +104,7 @@ kernel void bake_probes(Tree tree [[buffer(0)]],device const Vertex *vertices [[
                 float3 rawPos=hit.type==intersection_type::triangle
                     ? triangle_hit_pos(o,mesh,tri,hit.triangle_barycentric_coord,time)
                     : origin+d*hit.distance;
-                float3 n=s.frame.n, p=ray_origin(rawPos,s.geometric);
+                float3 n=s.frame.n, p=ray_origin_err(rawPos,s.geometric,s.err);
                 if (o.pbr.y>0) L=s.emission;
                 Lobes m=finish(s,o,-d,bank);
                 m.kd=probe_albedo(m);
@@ -106,6 +112,15 @@ kernel void bake_probes(Tree tree [[buffer(0)]],device const Vertex *vertices [[
                 m.ps=0;
                 m.pc=0;
                 m.coat=0;
+                m.fuzzWeight=0;
+                m.pf=0;
+#if !BS_SURFACE_ONLY
+                if (has_hetero_medium && has_null_medium_tlas && (cam.tuning.w>0 || cam.limits.y>0)) {
+                    int inside=medium_top(init_null_media(objects,bank,p,2u,time));
+                    scene.coverage.within=
+                        inside>=0 && objects[inside].finish.w==0 && medium_lookup(bank,objects[inside].label.x) ? uint(inside)+1u : 0u;
+                }
+#endif
                 if (cam.tuning.w>0)
                     L+=solar(scene,objects,bank,cam,p,-d,m,float2(uniform01(seed+4),uniform01(seed+5)),time,stream+631u).diffuse;
                 if (cam.limits.y>0) {

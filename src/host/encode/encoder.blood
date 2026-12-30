@@ -109,26 +109,54 @@ pub fn RenderOptions.validate_video_bitrate(options: RenderOptions) fails { Erro
     }
 }
 
-/// Infers `Format` from an output file path extension (defaulting to `Mp4H264`).
+/// Infers `Format` from an output file path extension (ASCII case-insensitive, defaulting to `Mp4H264`).
 pub fn format_from_path(path: str) -> Format {
-    if path.ends_with(".rgb16.mov") {
+    let low = std.text.ascii_lower_str(path)
+    if low.ends_with(".rgb16.mov") {
         Format.MovLosslessRgb16
-    } else if path.ends_with(".rgb.mov") {
+    } else if low.ends_with(".rgb.mov") {
         Format.MovLosslessRgb
-    } else if path.ends_with(".mov") || path.ends_with(".MOV") {
+    } else if low.ends_with(".mov") {
         Format.MovProRes4444
-    } else if path.ends_with(".webm") || path.ends_with(".WEBM") {
+    } else if low.ends_with(".webm") {
         Format.WebmVp9
-    } else if path.ends_with(".gif") || path.ends_with(".GIF") {
+    } else if low.ends_with(".gif") {
         Format.Gif
-    } else if path.ends_with(".10bit.mp4") || path.ends_with(".hevc10.mp4") {
+    } else if low.ends_with(".10bit.mp4") || low.ends_with(".hevc10.mp4") {
         Format.Mp4Hevc10
-    } else if path.ends_with(".av1.mp4") {
+    } else if low.ends_with(".av1.mp4") {
         Format.Mp4Av1
-    } else if path.ends_with(".hevc.mp4") || path.ends_with(".h265.mp4") {
+    } else if low.ends_with(".hevc.mp4") || low.ends_with(".h265.mp4") {
         Format.Mp4Hevc
     } else {
         Format.Mp4H264
+    }
+}
+
+priv fn format_container_ext(fmt: Format) -> str {
+    match fmt {
+        Format.Mp4H264 | Format.Mp4Hevc | Format.Mp4Hevc10 | Format.Mp4Av1 => ".mp4"
+        Format.MovProRes4444 | Format.MovLosslessRgb | Format.MovLosslessRgb16 => ".mov"
+        Format.WebmVp9 => ".webm"
+        Format.Gif => ".gif"
+    }
+}
+
+priv fn format_supports_alpha(fmt: Format) -> bool {
+    fmt is Format.MovProRes4444 | Format.WebmVp9
+}
+
+priv fn format_label(fmt: Format) -> str {
+    match fmt {
+        Format.Mp4H264 => "H.264 MP4"
+        Format.Mp4Hevc => "HEVC MP4"
+        Format.Mp4Hevc10 => "10-bit HEVC MP4"
+        Format.Mp4Av1 => "AV1 MP4"
+        Format.MovProRes4444 => "ProRes 4444 MOV"
+        Format.MovLosslessRgb => "lossless RGB MOV"
+        Format.MovLosslessRgb16 => "16-bit lossless RGB MOV"
+        Format.WebmVp9 => "VP9 WebM"
+        Format.Gif => "GIF"
     }
 }
 
@@ -139,6 +167,33 @@ priv fn is_wav_path(path: str) -> bool {
 priv enum EncoderSink {
     AvWriter { handle: u64 }
     FfmpegPipe { child: std.sys.PipeChild }
+    FfmpegFailed { detail: str }
+}
+
+priv const FFMPEG_STDERR_TAIL_BYTES: u64 = 2048
+
+priv fn ffmpeg_stderr_tail(stderr: str) -> str {
+    let trimmed = stderr.trim()
+    if trimmed.len() <= FFMPEG_STDERR_TAIL_BYTES {
+        return trimmed
+    }
+    let start = trimmed.len() - FFMPEG_STDERR_TAIL_BYTES
+    while start < trimmed.len() && !trimmed.is_char_boundary(start) {
+        start += 1
+    }
+    trimmed[start..trimmed.len()].trim()
+}
+
+priv fn ffmpeg_write_failure(move child: std.sys.PipeChild) -> str needs { std.sys.Process } {
+    let out = try { child.close()? } catch {
+        std.sys.IoError { .. } => return "ffmpeg PipeChild write_all failed (failed to read stderr)"
+    }
+    let tail = ffmpeg_stderr_tail(out.stderr)
+    if tail.len() > 0 {
+        "ffmpeg PipeChild write_all failed: $tail"
+    } else {
+        "ffmpeg PipeChild write_all failed"
+    }
 }
 
 priv fn wide_capture(fmt: Format) -> bool {
@@ -177,13 +232,7 @@ pub struct Encoder {
 }
 
 priv fn temp_path_for(path: str, fmt: Format) -> str {
-    let ext = match fmt {
-        Format.Mp4H264 | Format.Mp4Hevc | Format.Mp4Hevc10 | Format.Mp4Av1 => ".mp4"
-        Format.MovProRes4444 | Format.MovLosslessRgb | Format.MovLosslessRgb16 => ".mov"
-        Format.WebmVp9 => ".webm"
-        Format.Gif => ".gif"
-    }
-    "$path.bloodshot-tmp$ext"
+    "$path.bloodshot-tmp${format_container_ext(fmt)}"
 }
 
 /// Pre-mixes multiple (or offset/gain-adjusted) WAV `AudioClip`s into a single stereo 16-bit WAV
@@ -196,6 +245,35 @@ priv fn mix_wav_clips_for_av(audio: [AudioClip], temp_wav: str) -> bool needs { 
     } catch {
         Error { .. } => false
     }
+}
+
+/// Pre-mixes shaped WAV `AudioClip`s over `[skip_ns, skip_ns + dur_ns)` (or to the last clip's
+/// end when `dur_ns == 0`) into a single 48 kHz stereo 16-bit WAV so `AVAssetWriter` and FFmpeg
+/// receive the exact same samples as `verify` and `--audio-out`. Fails with `ErrorKind.Audio`
+/// when any clip cannot be decoded as WAV. Returns the frame count written (`0` skips writing).
+priv fn premix_shaped_wav(
+    clips: [AudioClip],
+    skip_ns: u64,
+    dur_ns: u64,
+    temp_wav: str,
+) -> u64 needs { std.sys.Fs } fails { Error } {
+    let skip_f = audio.ns_to_frame(skip_ns, audio.SR)
+    let limit: Option<u64> = if dur_ns > 0 {
+        .Some(audio.ns_to_frame(dur_ns, audio.SR))
+    } else {
+        .None
+    }
+    let mixed = try { mix_delivery_window(clips, skip_f, limit)? } catch {
+        Error { detail, .. } => fail err(
+            ErrorKind.Audio,
+            "audio clips with trim, fades, or gain_keys require decodable WAV inputs: $detail",
+        )
+    }
+    let frames = mixed.frames()
+    if frames > 0 {
+        write_wav_i16(temp_wav, mixed)?
+    }
+    frames
 }
 
 priv fn hardware_backend_error(reason: str, target_os: u8) -> str {
@@ -227,6 +305,16 @@ pub fn Encoder.open(
     audio: [AudioClip],
     options: RenderOptions,
 ) -> Encoder needs { std.sys.Fs, std.sys.Process, Host } fails { Error } {
+    encoder_open_for(path, spec, audio, options, true)?
+}
+
+priv fn encoder_open_for(
+    path: str,
+    spec: CanvasSpec,
+    audio: [AudioClip],
+    options: RenderOptions,
+    allow_gpu_yuv: bool,
+) -> Encoder needs { std.sys.Fs, std.sys.Process, Host } fails { Error } {
     if path.len == 0 {
         fail err(ErrorKind.Encode, "empty output path")
     }
@@ -257,12 +345,32 @@ pub fn Encoder.open(
     if options.piece && (audio.len > 0 || !(options.backend is Backend.AvFoundation) || !(options.format is Format.Mp4H264 | Format.Mp4Hevc)) {
         fail err(ErrorKind.Encode, "a piece requires silent H.264 or HEVC through AvFoundation")
     }
+    if options.transparent && !format_supports_alpha(options.format) {
+        fail err(ErrorKind.Encode, "transparent output requires ProRes 4444 (.mov) or VP9 (.webm)")
+    }
     let tmp = temp_path_for(path, options.format)
     let use_av = !options.print_roll && pick_use_av(options)
+    let require_av = options.draft || options.video_bitrate_kbps != 0u32
+    let has_audio = audio.len > 0 && !(options.format is Format.Gif)
+    let shaped_audio = has_audio && audio_requires_premix(audio)
+    let premixed_empty = false
     let temp_audio_path = ""
     let av_audio_path = ""
 
-    if use_av && audio.len > 0 {
+    if shaped_audio {
+        if require_av && !use_av && !(options.backend is Backend.Vaapi | Backend.Nvenc | Backend.MediaFoundation) {
+            let reason = if options.draft { "draft" } else { "video_bitrate_kbps" }
+            fail err(ErrorKind.Encode, hardware_backend_error(reason, std.os.target_os()))
+        }
+        let mix_path = "$tmp.mix.wav"
+        let frames = premix_shaped_wav(audio, options.audio_skip_ns, options.video_dur_ns, mix_path)?
+        if frames == 0 {
+            premixed_empty = true
+        } else {
+            temp_audio_path = mix_path.clone()
+            av_audio_path = mix_path
+        }
+    } else if use_av && has_audio {
         let needs_mix = audio.len > 1 || audio[0].start_ns > 0 || audio[0].gain_db.abs() > 0.005
         if needs_mix {
             let mix_path = "$tmp.mix.wav"
@@ -283,8 +391,8 @@ pub fn Encoder.open(
         }
     }
 
-    let require_av = options.draft || options.video_bitrate_kbps != 0u32
     if require_av && !use_av && !(options.backend is Backend.Vaapi | Backend.Nvenc | Backend.MediaFoundation) {
+        if temp_audio_path.len > 0 { std.sys.Fs.remove(temp_audio_path) ?? () }
         let reason = if options.draft { "draft" } else { "video_bitrate_kbps" }
         fail err(ErrorKind.Encode, hardware_backend_error(reason, std.os.target_os()))
     }
@@ -300,6 +408,7 @@ pub fn Encoder.open(
             | (if options.piece { AV_CODEC_PIECE } else { 0u64 })
         let pb = ui.engine.shell_bytes(tmp)
         let ab = if av_audio_path.len > 0 { ui.engine.shell_bytes(av_audio_path) } else { std.bytes.Bytes.with_capacity(0) }
+        let av_skip_ns = if shaped_audio { 0u64 } else { options.audio_skip_ns }
         let h = Host.av_open_with_bitrate(
             pb.view_of(),
             spec.width_px.to_u64(),
@@ -310,7 +419,7 @@ pub fn Encoder.open(
             options.crf.to_u64(),
             options.video_bitrate_kbps,
             options.keyframe_interval,
-            options.audio_skip_ns,
+            av_skip_ns,
             ab.view_of(),
         )
         if h != 0 {
@@ -330,12 +439,13 @@ pub fn Encoder.open(
             }
         }
         std.sys.Fs.remove(tmp) ?? ()
-        if temp_audio_path.len > 0 {
+        if require_av || !(options.backend is Backend.Auto) {
+            if temp_audio_path.len > 0 { std.sys.Fs.remove(temp_audio_path) ?? () }
+            fail err(ErrorKind.Encode, host_err_text(HostErrorChannel.Av, "AVAssetWriter failed to open '$tmp'"))
+        }
+        if !shaped_audio && temp_audio_path.len > 0 {
             std.sys.Fs.remove(temp_audio_path) ?? ()
             temp_audio_path = ""
-        }
-        if require_av || !(options.backend is Backend.Auto) {
-            fail err(ErrorKind.Encode, host_err_text(HostErrorChannel.Av, "AVAssetWriter failed to open '$tmp'"))
         }
     }
 
@@ -343,17 +453,29 @@ pub fn Encoder.open(
     let raw_yuv = false
     if wide_capture(options.format) {
         // FFmpeg owns the file and muxes audio. Metal supplies the graded samples.
-        h = Host.av_open_ex([],spec.width_px.to_u64(),spec.height_px.to_u64(),spec.fps.to_u64(),AV_CAPTURE_RGB48,0,0,0,[])
-        if h == 0 { fail err(ErrorKind.Encode, "failed to allocate RGB48 capture target") }
-    } else if yuv420_capture(spec, options) {
+        let capture_id = AV_CAPTURE_RGB48 | (if spec.deep { AV_CODEC_DEEP } else { 0u64 })
+        h = Host.av_open_ex([],spec.width_px.to_u64(),spec.height_px.to_u64(),spec.fps.to_u64(),capture_id,0,0,0,[])
+        if h == 0 {
+            if temp_audio_path.len > 0 { std.sys.Fs.remove(temp_audio_path) ?? () }
+            fail err(ErrorKind.Encode, "failed to allocate RGB48 capture target")
+        }
+    } else if allow_gpu_yuv && yuv420_capture(spec, options) {
         // Optional GPU BT.709 limited-range YUV420P capture; falls back to BGRA when unavailable.
         h = Host.av_open_ex([],spec.width_px.to_u64(),spec.height_px.to_u64(),spec.fps.to_u64(),AV_CAPTURE_YUV420P,0,0,0,[])
         raw_yuv = h != 0
     }
-    let cmd = build_ffmpeg_cmd_for(tmp, spec, audio, options, raw_yuv)
+    let ff_premix: Vec<AudioClip> = if shaped_audio && !premixed_empty {
+        [AudioClip.single(temp_audio_path)]
+    } else {
+        []
+    }
+    let ff_audio = if shaped_audio { ff_premix.view_of() } else { audio }
+    let ff_opts = if shaped_audio { RenderOptions { audio_skip_ns: 0u64, ..options } } else { options }
+    let cmd = build_ffmpeg_cmd_for(tmp, spec, ff_audio, ff_opts, raw_yuv)
     let child = try { std.sys.spawn_stdin(cmd)? } catch {
         std.sys.IoError { .. } => {
             if h != 0 { let _ = Host.av_abort(h) }
+            if temp_audio_path.len > 0 { std.sys.Fs.remove(temp_audio_path) ?? () }
             fail err(ErrorKind.Encode, "failed to spawn ffmpeg PipeChild for '$tmp'")
         }
     }
@@ -364,7 +486,7 @@ pub fn Encoder.open(
         av_handle: h
         raw_buf: Vec.filled(raw_len, 0u8)
         raw_yuv
-        temp_audio_path: ""
+        temp_audio_path
         output_path: path.clone()
         temp_path: tmp
         frame_bytes: spec.frame_bytes()
@@ -373,12 +495,11 @@ pub fn Encoder.open(
 }
 
 /// The canvas target: AVAssetWriter or a GPU-side FFmpeg capture (RGB48 / YUV420P). Zero selects BGRA readback.
-@budget(max_heap_allocs: 0)
 pub fn Encoder.native_av_handle(enc: Encoder) -> u64 { enc.av_handle }
 
 /// True when frames are piped to FFmpeg (including GPU-side RGB48 / YUV420P capture targets).
 @budget(max_heap_allocs: 0)
-priv fn encoder_is_ffmpeg(enc: Encoder) -> bool { enc.sink is EncoderSink.FfmpegPipe }
+priv fn encoder_is_ffmpeg(enc: Encoder) -> bool { enc.sink is EncoderSink.FfmpegPipe | EncoderSink.FfmpegFailed }
 
 /// Appends the just-completed canvas capture.
 pub fn Encoder.commit_captured(mut enc: Encoder) needs { std.sys.Process, Host } fails { Error } {
@@ -438,7 +559,7 @@ priv fn Encoder.write_input(mut enc: Encoder, bgra: [u8], reuse: bool) needs { s
         }
         EncoderSink.FfmpegPipe { child } => {
             let ch = move child
-            let err_opt: Option<Error> = try {
+            let failed = try {
                 if enc.raw_yuv {
                     ch.write_all(enc.raw_buf.view_of())?
                 } else if enc.raw_buf.len() > 0 {
@@ -446,12 +567,23 @@ priv fn Encoder.write_input(mut enc: Encoder, bgra: [u8], reuse: bool) needs { s
                 } else {
                     ch.write_all(bgra)?
                 }
-                .None
+                false
             } catch {
-                std.sys.IoError { .. } => .Some(err(ErrorKind.Encode, "ffmpeg PipeChild write_all failed"))
+                std.sys.IoError { .. } => true
             }
-            enc.sink = EncoderSink.FfmpegPipe { child: move ch }
-            err_opt
+            if failed {
+                let detail = ffmpeg_write_failure(move ch)
+                enc.sink = EncoderSink.FfmpegFailed { detail: detail.clone() }
+                .Some(err(ErrorKind.Encode, detail))
+            } else {
+                enc.sink = EncoderSink.FfmpegPipe { child: move ch }
+                .None
+            }
+        }
+        EncoderSink.FfmpegFailed { detail } => {
+            let msg = detail.clone()
+            enc.sink = EncoderSink.FfmpegFailed { detail }
+            .Some(err(ErrorKind.Encode, msg))
         }
     }
     if write_err is .Some(e) { fail e }
@@ -485,6 +617,11 @@ pub fn Encoder.close(move enc: Encoder) needs { std.sys.Fs, std.sys.Process, Hos
                 fail err(ErrorKind.Encode, "ffmpeg exited non-zero for '$output_path': ${out.stderr.trim()}")
             }
         }
+        EncoderSink.FfmpegFailed { detail } => {
+            std.sys.Fs.remove(temp_path) ?? ()
+            if temp_audio_path.len > 0 { std.sys.Fs.remove(temp_audio_path) ?? () }
+            fail err(ErrorKind.Encode, detail)
+        }
     }
     if temp_audio_path.len > 0 {
         std.sys.Fs.remove(temp_audio_path) ?? ()
@@ -502,6 +639,7 @@ pub fn Encoder.abort(move enc: Encoder) needs { std.sys.Fs, std.sys.Process, Hos
     match move sink {
         EncoderSink.AvWriter { handle } => { let _ = Host.av_abort(handle) }
         EncoderSink.FfmpegPipe { child } => child.abort()
+        EncoderSink.FfmpegFailed { .. } => {}
     }
     std.sys.Fs.remove(temp_path) ?? ()
     if temp_audio_path.len > 0 {

@@ -58,7 +58,7 @@ Every contested word belongs to **exactly one** bounded context. Other contexts 
 | `Field` | `shading` | `Field2D` (2D scalar `f32` buffer) | `SdfField` (3D distance trait), `FieldHistory` (GPU ping-pong), `FlowField` (sim) |
 | `Surface` | `stage` | 2D tactile panel material (`.glass`, `.sculpted`, `.brushed`) | `SurfacePin` (3D), `SurfaceContact` (verify), `TrackedSurface` (matchmove) |
 | `Shader` | `shading` | Custom GPU program (`ShaderId`, `ShaderSpec`, `ShaderStamp`) | `ShaderTable` (live in `0.1.0`; was `ShaderBank`, folds into `Assets` in `0.2`) |
-| `Take` | `host` | Recorded live-interactive pose/frame stream (`TakeSource`, `TakeFilm`) | `character.MotionClip` (was `PerfBehavTake`) |
+| `Take` | `core` | Immutable, deterministic, BLAKE3-keyed cached simulation recording (`Take<F>`, `src/core/take.blood`) | `TakeSource` / `TakeFilm` (`host`, live-interactive pose/frame stream in `src/host/io/take_source.blood`), `character.MotionClip` (was `PerfBehavTake`) |
 | `Sample` | `core` | Single frame-evaluation instant (`t, frame, dt, shutter, quality, roi`) | `PcmSample` / `SampleKit` (audio), `CurveSample` (spline), `SdfSample` (SDF) |
 | `Frame` | `core` | One discrete output picture / index (`frame: u64`) | `Transform` (coordinate basis), `Border` (was `LayerFrame`), `FrameBounds` |
 | `Pass` | `stage` | `DrawPass { Under, Content, Overlay }` | `AovKind` (3D render output), `PassReveal` |
@@ -144,7 +144,7 @@ current names from planned changes.
 | `farm.Problem`, `frames.Problem`, `transport.Problem`, `PreflightInfo` | `Error`, `PreflightReport` | ✅ Done (`0.1.0`) | `tools/{farm,frames,transport}/` |
 | `PerfError`, `PerformanceError`, `PerformanceFileError`, `PerfCliError` | `character.Error` (with `Error.Kind`), `character.FileError`, `character.CliError` | Planned for `0.2` (not yet renamed) | `src/core/`, `src/character/`, `src/host/` |
 | `edit.EditError`, `shot.ShotError` | `edit.Error`, `shot.Error` (`Assembly.Error` in `0.2`) | ✅ Done (`0.1.0`) | `src/edit/sequence.blood`, `src/scene/assembly/rig.blood` |
-| `ErrorKind`, `LinalgErrorKind`, `RationalErrorKind`, `PuppetErrorKind`, `RigErrorKind` | `Error.Kind`, `LinalgError.Kind`, etc. | Planned for `0.2` (not yet renamed) | `src/core/`, `src/character/rig/` |
+| `ErrorKind`, `LinalgErrorKind`, `RationalErrorKind`, `PuppetErrorKind`, `RigErrorKind` | `Error.Kind`, `LinalgError.Kind`, `RationalError.Kind`, `PuppetError.Kind`, `RigError.Kind` | Partial: all 4 non-root kinds (`RigError.Kind`, `PuppetError.Kind`, `LinalgError.Kind`, `RationalError.Kind`) migrated; only root `ErrorKind` remains (planned for `0.2`) | `src/core/`, `src/character/rig/` |
 | `color.ColorMatrix`, `gpu.GpuBudget` | `color.Matrix`, `gpu.Budget` | ✅ Done (`0.1.0`) | `src/core/color/primaries.blood`, `src/scene/budget.blood` |
 | `GpuBudget.of_frame` | `gpu.Budget.from_frame` | ✅ Done (`0.1.0`) | `src/scene/budget.blood` |
 | `make_dir` | `create_dir` (or `priv`) | ✅ Done (`0.1.0`) | `src/host/measure/measure_cli_args.blood` |
@@ -170,7 +170,7 @@ current names from planned changes.
 | `pub` types in test files | `priv struct` (0 leaked `pub` items in `*_tests.blood`) | ✅ Done (`0.1.0`) | `src/**/*_tests.blood` |
 | 52 `gpu_pathtrace_tests_*.blood` | `pathtrace_*_tests.blood` in `src/host/tests/` | ✅ Done (`0.1.0`) | `src/host/tests/` |
 | 15 `foo/foo.blood` files | Concept name (`sequence.blood`, `service.blood`, `runner.blood`, etc.) | ✅ Done (`0.1.0`) | `src/*/` |
-| `draw_{panel,pill,text,masked_rise,slot_roll}` + `*_spec` | `Stage.{panel,pill,text}` (delete positional twins & `_spec` suffix) | Planned for `0.2` (not yet renamed) | `src/stage/draw.blood` |
+| `draw_{panel,pill,text,masked_rise,slot_roll}` + `*_spec` | `Stage.{panel,pill,text}` (delete positional twins & `_spec` suffix) | Partial: `*_spec` twins retired (`0` remaining); `Stage.*` move planned for `0.2` | `src/stage/draw.blood` |
 | `MixGraph.add_{voice,music}`, `ReelPlan.add_shot*`, `ShapePath.add_*` | `Mix.insert`, `Reel.push`, `ShapePath.push_*` | Planned for `0.2` (not yet renamed) | `src/audio/`, `src/core/reel.blood`, `src/stage/shape/` |
 
 **Wire/hash literal freeze:** Do **not** alter `"BKU1"`, `perf/results.jsonl` keys, `project` JSON schema field names, or shader-cache hash domains during symbol renames unless bumped in a dedicated format-version PR.
@@ -183,10 +183,14 @@ current names from planned changes.
 ```json
 {
   "lexicon": true,
-  "allow": []
+  "allow": [],
+  "affine": [
+    "bloodshot.Coupled",
+    "bloodshot.Hooked"
+  ]
 }
 ```
-**Live and enforced in `0.1.0`:** `0` warnings and `0` `advice` (only `unwired_export` within the shrinking ratchet cap is permitted).
+**Live and enforced in `0.1.x`:** `0` warnings and `0` `advice` (only `unwired_export` up to `unwired_cap` in `scripts/lib/checks.sh` is permitted; `affine` skips `unmarked_copy` on `bloodshot.Coupled` and `bloodshot.Hooked`).
 
 ### 7.2 `tools/lexicon.blood` (pure-Blood, `std`-only, live and enforced via `--check`)
 Run `./scripts/bloodshot lint --check` to check names in `src/` and `tools/`.

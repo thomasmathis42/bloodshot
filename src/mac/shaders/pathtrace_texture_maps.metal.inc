@@ -9,8 +9,10 @@ struct MapBank {
     array<texture3d<half>,64> volumes [[id(4108)]];
     device const uint *plumes [[id(4172)]];
     device const uint *plumeEmbers [[id(4173)]];
-    array<texture3d<half>,80> plumeTex [[id(4174)]];
-    array<texture1d<float>,16> plumeLut [[id(4254)]];
+    array<texture3d<half>,128> plumeTex [[id(4174)]];
+    array<texture1d<float>,16> plumeLut [[id(4302)]];
+    device const uint *lightTree [[id(4318)]];
+    array<device const half4 *,64> volumeBounds [[id(4319)]];
 };
 
 // Shared by the ray and volume lighting passes. Match IesProfile.to_map:
@@ -93,8 +95,16 @@ struct MatExt {
     float4 weather_params; // x = ao_radius, y = top_roughness, z = grime_height, w = streak_amount
     float grime_base_y, top_threshold, streak_scale;
     uint dielectric_priority;
+    uint weave_warp;       // MaskRef of the warp-on-top coverage (0 = not woven)
+    uint weft_finish;      // unorm8x4: rgb = weft tint, a = weft roughness
+    float weft_anisotropy, specular_aa;
+    uint sheer;            // unorm8x4: cover_warp, cover_weft, forward_g, forward_weight
+    uint fiber_tt;         // unorm8x4: tt_weight, tt_roughness, r_weight, reserved=0
+    uint fiber_tint;       // unorm8x4: rgb = linear TT dye tint, a = reserved=0
+    uint cloth_pad;        // reserved (0)
 };
-static_assert(sizeof(MatExt) == 208, "MatExt ABI");
+constant uint kMatExtWords = 60u;
+static_assert(sizeof(MatExt) == 240, "MatExt ABI");
 
 constant uint kWeatherAo          = 1u << 0;
 constant uint kWeatherMottle      = 1u << 1;
@@ -114,6 +124,7 @@ struct HeteroMedium {
     uint4 meta;                 // x = vol_slot (0..63), y = max_steps, z = max_scatters, w = flags
 };
 static_assert(sizeof(HeteroMedium) == 96, "HeteroMedium ABI");
+constant uint kMediumLit = 1u << 0; // bits 8..15 = back-lobe weight, 16..23 = its |g| (unorm8)
 
 constant uint kExtClearcoat      = 1u << 0;
 constant uint kExtCoatIor        = 1u << 1;
@@ -152,7 +163,7 @@ inline device const MatExt *mat_ext_lookup(device const MapBank &bank, uint draw
     if (drawId >= tbl[0]) return nullptr;
     uint extId = tbl[4u + drawId];
     if (extId == 0u || extId > tbl[1]) return nullptr;
-    return (device const MatExt *)(tbl + tbl[2] + (extId - 1u) * 52u);
+    return (device const MatExt *)(tbl + tbl[2] + (extId - 1u) * kMatExtWords);
 }
 
 inline uchar obj_dielectric_priority(device const MapBank &bank, device const Object &o) {
@@ -177,6 +188,23 @@ inline device const HeteroMedium *medium_lookup(device const MapBank &bank, uint
     if (!has_hetero_medium) return nullptr;
     device const MatExt *ext = mat_ext_lookup(bank, drawId);
     return (ext && ext->medium_id > 0u) ? medium_by_id(bank, ext->medium_id) : nullptr;
+}
+
+// Boundaryless, index-matched open-air heterogeneous volume (ior == 1.0).
+inline bool is_null_medium(device const MapBank &bank, device const Object &o) {
+    if (!has_hetero_medium || o.finish.w != 0.f || o.medium.w != 1.f) return false;
+    device const MatExt *ext = mat_ext_lookup(bank, o.label.x);
+    return ext != nullptr && ext->medium_id > 0u;
+}
+
+inline uint null_medium_count(device const MapBank &bank) {
+    if (!has_hetero_medium || !bank.mediums) return 0u;
+    return bank.mediums[1];
+}
+
+inline bool analytic_null_media(device const MapBank &bank) {
+    if (!has_hetero_medium || !bank.mediums) return false;
+    return bank.mediums[3] != 0u;
 }
 
 inline float4 mask_sample4(device const MapBank &bank, uint ref, MaskCoord mc) {
@@ -233,6 +261,12 @@ inline float3 triplanar_weights(float3 n) {
     w = w * w;
     float ws = w.x + w.y + w.z;
     return ws > 1e-12f ? (w / ws) : float3(0.f, 0.f, 1.f);
+}
+
+// The lookups below skip an axis that hardly counts. This is the weight they kept.
+inline float triplanar_kept(float3 n) {
+    float3 w = triplanar_weights(n);
+    return dot(w, select(float3(0.f), float3(1.f), w > 1e-4f));
 }
 
 inline float3 triplanar_map(device const MapBank &bank, float id, float3 wp, float3 n,

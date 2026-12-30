@@ -37,7 +37,14 @@ pub struct XpbdConfig {
     pub seed: u64 = 0x9e37_79b9_7f4a_7c15
 }
 
-/// Physical parameters for a triangle-mesh cloth body (44 bytes, `Copy`).
+/// Physical parameters for a triangle-mesh cloth body (60 bytes, `Copy`).
+///
+/// The original `chiffon` through `leather` presets below intentionally stiffen
+/// `stretch_compliance` by 1–2 orders of magnitude relative to raw KES-FB1
+/// tensile measurements (keeping them below XPBD's `1e-4 m/N` LRA threshold and
+/// visually inextensible at low iteration counts) and use padded `2–6 mm`
+/// collision thicknesses to preserve existing film looks. Direct measured SI
+/// presets (`cotton`, `jersey`) live in `src/sim/xpbd/presets.blood`.
 @derive(Copy)
 pub struct ClothMaterial {
     /// Areal mass density (kg/m^2).
@@ -46,14 +53,24 @@ pub struct ClothMaterial {
     pub thickness: f32 = 0.004
     /// Edge stretch compliance `alpha` (m/N; smaller is stiffer).
     pub stretch_compliance: f32 = 1.0e-5
-    /// Diagonal shear-edge compliance on grids (m/N).
+    /// Diagonal and UV-bias shear-edge compliance (m/N).
     pub shear_compliance: f32 = 1.0e-4
     /// Inverse flexural rigidity `1 / D` (1 / (N*m)); scaled per hinge by
     /// discrete-shells `A_diamond / (3 * |e|^2)` for mesh independence.
     pub bend_compliance: f32 = 200.0
+    /// Stiffness-proportional XPBD Rayleigh damping time constant for stretch edges (s; `beta = b / alpha`).
+    /// Damps relative strain rate only (never rigid-body motion); `0` disables.
+    pub stretch_damping: f32 = 0.0
+    /// Stiffness-proportional XPBD Rayleigh damping time constant for shear edges (s; `0` disables).
+    pub shear_damping: f32 = 0.0
+    /// Stiffness-proportional XPBD Rayleigh damping time constant for dihedral bending (s; `0` disables).
+    pub bend_damping: f32 = 0.0
+    /// Kawabata KES-FB2 bending hysteresis `2HB` (N*m/m = N; `0` disables).
+    /// Scaled per hinge to coercive dry-friction torque `T_c = 0.5 * 2HB * |e_0|`.
+    pub bend_hysteresis: f32 = 0.0
     /// Elastic dihedral bend threshold (rad); values `> pi` disable plastic yield.
     pub plastic_yield_rad: f32 = 3.2
-    /// Fraction in `[0, 1]` of excess bend angle absorbed into rest angle per substep.
+    /// Plastic creep rate (1/s); absorbs `1 - exp(-rate * h)` of excess bend angle per substep.
     pub plastic_creep: f32 = 0.0
     /// Fractional elongation `(len - rest) / rest` that triggers tearing (`<= 0` disables).
     pub tear_strain: f32 = 0.0
@@ -65,42 +82,90 @@ pub struct ClothMaterial {
     pub friction: f32 = 0.35
 }
 
-/// Lightweight, supple silk with low bending stiffness and brisk aero lift.
+/// Ultra-light sheer chiffon (~40 g/m^2, KES B ~ 0.8 uN*m, c ~ 1.3 cm) with airy drape.
+pub fn ClothMaterial.chiffon() -> ClothMaterial {
+    ClothMaterial {
+        density: 0.04, thickness: 0.002,
+        stretch_compliance: 2.5e-5, shear_compliance: 0.10, bend_compliance: 1250000.0,
+        stretch_damping: 2.0e-5, shear_damping: 1.0e-4, bend_damping: 1.0e-4, bend_hysteresis: 8.0e-5,
+        plastic_yield_rad: 3.2, plastic_creep: 0.0, tear_strain: 0.0,
+        drag: 0.75, lift: 0.45, friction: 0.22,
+    }
+}
+
+/// Lightweight, supple silk (~70 g/m^2, KES B ~ 4 uN*m, c ~ 1.8 cm) with fluid drape.
 pub fn ClothMaterial.silk() -> ClothMaterial {
     ClothMaterial {
         density: 0.07, thickness: 0.003,
-        stretch_compliance: 1.5e-5, shear_compliance: 2.5e-4, bend_compliance: 80000.0,
+        stretch_compliance: 1.5e-5, shear_compliance: 0.04, bend_compliance: 250000.0,
+        stretch_damping: 2.0e-5, shear_damping: 1.5e-4, bend_damping: 1.5e-4, bend_hysteresis: 4.0e-4,
         plastic_yield_rad: 3.2, plastic_creep: 0.0, tear_strain: 0.0,
-        drag: 1.25, lift: 0.55, friction: 0.25,
+        drag: 1.15, lift: 0.45, friction: 0.22,
     }
 }
 
-/// Crisp woven linen with moderate stiffness and mild creasing.
+/// Heavy plush velvet (~350 g/m^2, KES B ~ 35 uN*m, c ~ 2.2 cm) with dead-settling folds and pile grip.
+pub fn ClothMaterial.velvet() -> ClothMaterial {
+    ClothMaterial {
+        density: 0.35, thickness: 0.005,
+        stretch_compliance: 1.0e-5, shear_compliance: 0.025, bend_compliance: 28500.0,
+        stretch_damping: 5.0e-5, shear_damping: 3.0e-4, bend_damping: 4.0e-4, bend_hysteresis: 2.5e-3,
+        plastic_yield_rad: 2.0, plastic_creep: 0.5, tear_strain: 0.0,
+        drag: 1.20, lift: 0.15, friction: 0.58,
+    }
+}
+
+/// Lofty, resilient wool (~280 g/m^2, KES B ~ 67 uN*m, c ~ 2.9 cm) with full crease recovery.
+pub fn ClothMaterial.wool() -> ClothMaterial {
+    ClothMaterial {
+        density: 0.28, thickness: 0.0045,
+        stretch_compliance: 3.0e-5, shear_compliance: 0.016, bend_compliance: 15000.0,
+        stretch_damping: 4.0e-5, shear_damping: 2.5e-4, bend_damping: 3.0e-4, bend_hysteresis: 3.0e-3,
+        plastic_yield_rad: 3.2, plastic_creep: 0.0, tear_strain: 0.0,
+        drag: 1.15, lift: 0.25, friction: 0.55,
+    }
+}
+
+/// Crisp woven linen (~180 g/m^2, KES B ~ 29 uN*m, c ~ 2.5 cm) with soft hysteresis and creasing.
 pub fn ClothMaterial.linen() -> ClothMaterial {
     ClothMaterial {
-        density: 0.18, thickness: 0.004,
-        stretch_compliance: 8.0e-6, shear_compliance: 1.0e-4, bend_compliance: 220.0,
-        plastic_yield_rad: 1.1, plastic_creep: 0.08, tear_strain: 0.0,
-        drag: 1.15, lift: 0.40, friction: 0.42,
+        density: 0.18, thickness: 0.0035,
+        stretch_compliance: 8.0e-6, shear_compliance: 0.02, bend_compliance: 35000.0,
+        stretch_damping: 3.0e-5, shear_damping: 2.0e-4, bend_damping: 2.5e-4, bend_hysteresis: 1.8e-3,
+        plastic_yield_rad: 1.0, plastic_creep: 3.0, tear_strain: 0.0,
+        drag: 1.10, lift: 0.30, friction: 0.42,
     }
 }
 
-/// Heavy twill denim with firm drape and structured folds.
+/// Heavy twill denim (~400 g/m^2, B ~ 143 uN*m, c ~ 3.3 cm) with structured folds.
 pub fn ClothMaterial.denim() -> ClothMaterial {
     ClothMaterial {
-        density: 0.40, thickness: 0.006,
-        stretch_compliance: 3.0e-6, shear_compliance: 4.0e-5, bend_compliance: 20.0,
-        plastic_yield_rad: 1.35, plastic_creep: 0.05, tear_strain: 0.0,
-        drag: 1.05, lift: 0.25, friction: 0.55,
+        density: 0.40, thickness: 0.0045,
+        stretch_compliance: 3.0e-6, shear_compliance: 0.008, bend_compliance: 7000.0,
+        stretch_damping: 3.0e-5, shear_damping: 2.0e-4, bend_damping: 3.0e-4, bend_hysteresis: 4.0e-3,
+        plastic_yield_rad: 1.25, plastic_creep: 1.5, tear_strain: 0.0,
+        drag: 1.05, lift: 0.20, friction: 0.55,
     }
 }
 
-/// Stiff full-grain leather that resists bending and retains sharp creases.
+/// Heavy woven duck canvas (~420 g/m^2, B ~ 286 uN*m, c ~ 4.1 cm), firm and tearable under load.
+pub fn ClothMaterial.canvas() -> ClothMaterial {
+    ClothMaterial {
+        density: 0.42, thickness: 0.005,
+        stretch_compliance: 2.0e-6, shear_compliance: 0.006, bend_compliance: 3500.0,
+        stretch_damping: 3.0e-5, shear_damping: 2.5e-4, bend_damping: 3.5e-4, bend_hysteresis: 6.0e-3,
+        plastic_yield_rad: 1.20, plastic_creep: 2.0, tear_strain: 0.12,
+        drag: 1.05, lift: 0.20, friction: 0.52,
+    }
+}
+
+/// Stiff full-grain leather (~850 g/m^2, B ~ 20 mN*m, c ~ 13.4 cm) that retains sharp creases.
 pub fn ClothMaterial.leather() -> ClothMaterial {
     ClothMaterial {
-        density: 0.85, thickness: 0.008,
-        stretch_compliance: 1.0e-6, shear_compliance: 1.5e-5, bend_compliance: 0.4,
-        plastic_yield_rad: 0.65, plastic_creep: 0.25, tear_strain: 0.0,
+        density: 0.85, thickness: 0.006,
+        stretch_compliance: 1.0e-6, shear_compliance: 0.002, bend_compliance: 50.0,
+        stretch_damping: 4.0e-5, shear_damping: 3.0e-4, bend_damping: 4.0e-4, bend_hysteresis: 0.012,
+        plastic_yield_rad: 0.65, plastic_creep: 6.0, tear_strain: 0.0,
         drag: 0.95, lift: 0.15, friction: 0.62,
     }
 }
@@ -110,12 +175,13 @@ pub fn ClothMaterial.rubber_sheet() -> ClothMaterial {
     ClothMaterial {
         density: 1.10, thickness: 0.006,
         stretch_compliance: 4.0e-3, shear_compliance: 6.0e-3, bend_compliance: 40.0,
+        stretch_damping: 1.0e-4, shear_damping: 1.5e-4, bend_damping: 2.0e-4, bend_hysteresis: 0.0,
         plastic_yield_rad: 3.2, plastic_creep: 0.0, tear_strain: 0.0,
         drag: 1.0, lift: 0.20, friction: 0.78,
     }
 }
 
-/// Physical parameters for a tetrahedral softbody (28 bytes, `Copy`).
+/// Physical parameters for a tetrahedral softbody (40 bytes, `Copy`).
 @derive(Copy)
 pub struct SoftbodyMaterial {
     /// Volumetric mass density (kg/m^3).
@@ -132,6 +198,15 @@ pub struct SoftbodyMaterial {
     pub friction: f32 = 0.5
     /// Normal bounce restitution in `[0, 1]` against solid colliders.
     pub restitution: f32 = 0.25
+    /// Equivalent deviatoric Hencky (log) yield strain `sqrt(2/3) * ||dev(ln Sigma)||_F`
+    /// (dimensionless; `<= 0` disables tetrahedral plasticity).
+    pub plastic_yield: f32 = 0.0
+    /// Plastic creep rate (1/s); absorbs `1 - exp(-rate * h)` of excess equivalent
+    /// deviatoric log-strain per substep (`<= 0` disables tetrahedral plasticity).
+    pub plastic_creep: f32 = 0.0
+    /// Maximum cumulative equivalent plastic strain per tetrahedron
+    /// (dimensionless; `<= 0` disables tetrahedral plasticity).
+    pub plastic_max: f32 = 0.0
 }
 
 /// Soft, wobbly, nearly incompressible gelatin.
@@ -173,7 +248,7 @@ pub struct RodMaterial {
     pub linear_density: f32 = 0.01
     /// Cross-section collision radius (m).
     pub radius: f32 = 0.004
-    /// Axial stretch compliance `alpha` (m/N).
+    /// Inverse axial rigidity `1 / (E * A)` (1 / N; `add_rod` scales by segment length `L` to `m/N`).
     pub stretch_compliance: f32 = 1.0e-6
     /// Inverse flexural rigidity `1 / (E * I)` (1 / (N*m^2); smaller is stiffer).
     pub bend_compliance: f32 = 50.0
@@ -206,8 +281,8 @@ pub struct XpbdCollider {
     /// Caller-chosen identifier.
     pub id: u32 = 0
     pub shape: XpbdShape = .Sphere { radius: 0.1 }
-    pub pos: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
-    pub rot: RigidQuat = RigidQuat {}
+    pub position: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub rotation: RigidQuat = RigidQuat {}
     pub linear_vel: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
     pub angular_vel: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
     /// Dynamic Coulomb friction coefficient.
@@ -243,8 +318,8 @@ pub struct ClothGridSpec {
     pub cols: u32 = 16
     /// Quad count along local `+Z` (clamped to `>= 1`; yields `rows + 1` vertices).
     pub rows: u32 = 16
-    pub rot: RigidQuat = RigidQuat {}
-    pub vel: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub rotation: RigidQuat = RigidQuat {}
+    pub velocity: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
 }
 
 /// Placement and resolution descriptor for `XpbdWorld.add_softbody_box` (64 bytes, `Copy`).
@@ -257,8 +332,8 @@ pub struct SoftbodyBoxSpec {
     pub nx: u32 = 3
     pub ny: u32 = 3
     pub nz: u32 = 3
-    pub rot: RigidQuat = RigidQuat {}
-    pub vel: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    pub rotation: RigidQuat = RigidQuat {}
+    pub velocity: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
 }
 
 /// Handle identifying a body added to `XpbdWorld` (12 bytes, `Copy`).
@@ -337,6 +412,7 @@ priv struct XpbdDist {
     priv b: u32
     priv rest_len: f32
     priv compliance: f32
+    priv damping: f32
     priv tear_strain: f32
     priv active: bool
 }
@@ -350,6 +426,9 @@ priv struct XpbdBend {
     priv d: u32
     priv rest_angle: f32
     priv compliance: f32
+    priv damping: f32
+    /// Pre-scaled coercive dry-friction torque `T_c = 0.5 * 2HB * |e_0|` (N*m).
+    priv hysteresis: f32
     priv yield_rad: f32
     priv creep: f32
     priv active: bool
@@ -368,6 +447,20 @@ priv struct XpbdTet {
     priv q0: V3
     priv q1: V3
     priv q2: V3
+}
+
+/// Opt-in log-strain plasticity state for one `XpbdTet` (48 bytes, `Copy`).
+/// `edges` maps the 6 oriented tet edges to `XpbdWorld.dists`; bit `k` of
+/// `edge_mask` is set iff `edges[k]` is present.
+@derive(Copy)
+priv struct XpbdTetPlastic {
+    priv tet: u32
+    priv yield_strain: f32
+    priv creep: f32
+    priv max_strain: f32
+    priv accumulated: f32
+    priv edges: [u32; 6]
+    priv edge_mask: u8
 }
 
 @derive(Copy)
@@ -414,11 +507,65 @@ priv struct XpbdContact {
     priv restitution: f32
 }
 
+/// One permanently recorded torn cloth half-edge (20 bytes, `Copy`).
+/// Stores invariant triangle indices and half-edge slots so live vertex indices
+/// stay exact across subsequent splits without duplicating or drifting state.
+@derive(Copy)
+priv struct XpbdTearRecord {
+    priv tri: u32
+    priv opp_tri: u32
+    priv slot: u8
+    priv opp_slot: u8
+    priv opp_rev: bool
+    priv birth_step: u32
+    priv birth_s: f32
+}
+
+/// Reusable per-step and per-substep scratch buffers for `XpbdWorld`
+/// (never serialized; keeps warm `step` calls allocation-free).
+priv struct XpbdScratch {
+    priv pred: Vec<V3> = []
+    priv comp: Vec<V3> = []
+    priv step_start: Vec<V3> = []
+    priv pin_start: Vec<V3> = []
+    priv supported: Vec<V3> = []
+    priv v_pre: Vec<V3> = []
+    priv body_touched: Vec<bool> = []
+    priv rest_max_v2: Vec<f32> = []
+    priv rest_sum_v2: Vec<f64> = []
+    priv rest_max_d2: Vec<f32> = []
+    priv rest_counts: Vec<u64> = []
+    priv rest_pin_moved: Vec<bool> = []
+    priv rest_quiet: Vec<f32> = []
+    priv aero_drag_c: Vec<f32> = []
+    priv aero_drag_air: Vec<V3> = []
+    priv aero_lift_imp: Vec<V3> = []
+    priv self_push_used: Vec<f32> = []
+    priv self_fast_verts: Vec<u32> = []
+    priv self_grid: SpatialGrid = SpatialGrid {}
+    priv self_edges: EdgeGrid = EdgeGrid {}
+    priv plastic_edge_sum: Vec<f64> = []
+    priv plastic_edge_cnt: Vec<u32> = []
+    priv plastic_edge_dirty: Vec<bool> = []
+}
+
+/// Resize `buf` to `len` filled with `val`, reusing existing heap capacity.
+@inline
+priv fn fill_scratch_vec<T: Copy>(mut buf: Vec<T>, len: u64, move val: T) {
+    if buf.len() == len {
+        for i in 0..len { buf[i] = val }
+    } else {
+        buf.clear()
+        for _ in 0..len { buf.push(val) }
+    }
+}
+
 /// Deterministic unified small-steps XPBD simulation world (pure, zero I/O).
 pub struct XpbdWorld {
     priv cfg: XpbdConfig
     priv wind: XpbdWind
     priv time_s: f32
+    priv step_count: u32
     priv tear_count: u32
     priv bodies: Vec<XpbdBodyRecord>
     priv particles: Vec<XpbdParticle>
@@ -426,27 +573,37 @@ pub struct XpbdWorld {
     priv dists: Vec<XpbdDist>
     priv bends: Vec<XpbdBend>
     priv tets: Vec<XpbdTet>
+    priv tet_plastic: Vec<XpbdTetPlastic> = []
     priv rod_segs: Vec<XpbdRodSeg>
     priv rod_bends: Vec<XpbdRodBend>
     priv rod_twists: Vec<XpbdRodTwist>
     priv pins: Vec<XpbdPin>
     priv colliders: Vec<XpbdCollider>
+    priv prev_colliders: Vec<XpbdCollider> = []
+    priv target_colliders: Vec<XpbdCollider> = []
+    priv tear_records: Vec<XpbdTearRecord>
     // Scratch & derived caches (never affect serialized determinism).
+    priv tear_seen: Set<u64>
     priv topo_dirty: bool
     priv adj_offsets: Vec<u32>
     priv adj_neighbors: Vec<u32>
+    priv lra_dirty: bool
+    priv lra_tethers: Vec<XpbdTether>
     priv lambda_dist: Vec<f32>
     priv lambda_bend: Vec<f32>
+    priv lambda_bend_f: Vec<f32>
     priv lambda_tet_v: Vec<f32>
     priv lambda_tet_d: Vec<f32>
     priv lambda_rod: Vec<f32>
+    priv lambda_rod_twist: Vec<f32>
     priv contacts: Vec<XpbdContact>
+    priv scratch: XpbdScratch = XpbdScratch {}
 }
 
 @inline
 priv fn clone_xpbd_collider(c: XpbdCollider) -> XpbdCollider {
     XpbdCollider {
-        id: c.id, shape: c.shape, pos: c.pos, rot: c.rot,
+        id: c.id, shape: c.shape, position: c.position, rotation: c.rotation,
         linear_vel: c.linear_vel, angular_vel: c.angular_vel,
         friction: c.friction, static_friction: c.static_friction,
         restitution: c.restitution,

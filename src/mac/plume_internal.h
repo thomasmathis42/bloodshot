@@ -15,6 +15,7 @@ typedef struct {
     BsFireJet jets[BS_BURST_STREAMS];
     simd_float4 trail; // start, duration, radius, extinction
     simd_float4 solver; // flags, render mode, coupled lighting endpoint and order
+    BsPlumeExt ext;     // unpacked BS_PLUME_EXT (defaults with meta.x == 0 when absent)
 } BsFireBox;
 
 static_assert(sizeof(BsFireLight) == 48 && alignof(BsFireLight) == 16 &&
@@ -25,7 +26,7 @@ static_assert(sizeof(BsFireJet) == 48 && alignof(BsFireJet) == 16 &&
               offsetof(BsFireJet, reach) == 0 && offsetof(BsFireJet, bow) == 16 &&
               offsetof(BsFireJet, shape) == 32,
               "BsFireJet must match MSL FireJet in pathtrace_fluid_mac.m");
-static_assert(sizeof(BsFireBox) == 2112 && alignof(BsFireBox) == 16 &&
+static_assert(sizeof(BsFireBox) == 2288 && sizeof(BsFireBox) < 4096 && alignof(BsFireBox) == 16 &&
               offsetof(BsFireBox, lo) == 0 && offsetof(BsFireBox, span) == 16 &&
               offsetof(BsFireBox, grid) == 32 && offsetof(BsFireBox, tip) == 48 &&
               offsetof(BsFireBox, jet) == 64 && offsetof(BsFireBox, chemistry) == 80 &&
@@ -33,12 +34,27 @@ static_assert(sizeof(BsFireBox) == 2112 && alignof(BsFireBox) == 16 &&
               offsetof(BsFireBox, sky) == 128 && offsetof(BsFireBox, lights) == 144 &&
               offsetof(BsFireBox, streams) == 528 && offsetof(BsFireBox, jets) == 544 &&
               offsetof(BsFireBox, trail) == 2080 &&
-              offsetof(BsFireBox, solver) == 2096,
+              offsetof(BsFireBox, solver) == 2096 &&
+              offsetof(BsFireBox, ext) == 2112,
               "BsFireBox must match MSL FireBox in pathtrace_fluid_mac.m");
 
 // Opaque mid-shutter obstacles for secondary packet flights.
 BsAccel bs_plume_walls(id<MTLCommandBuffer> cb,const BsTrace *frame,const BsFireBox *box,
-                        const float *vertices,const uint32_t *indices);
+                        const float *vertices,const uint32_t *indices,char *err,size_t cap);
+// Scene-wide static mid-shutter opaque shadow TLAS for baked uncoupled plume
+// lighting (MipCone, MipSH, Hybrid residual, NeumannP1).
+typedef struct {
+    BsAccel tree;
+    NSArray<BsAccel> *blas;
+    simd_uint4 meta; // x = active (0/1), y = ignore[0..3], z = ignore[4..7], w = hasShadowGroup (0/1)
+} BsPlumeShadow;
+bool bs_plume_shadow_tree(id<MTLCommandBuffer> cb, const BsTrace *frame, const uint8_t lightIgnore[8],
+                          BsPlumeShadow *out, char *err, size_t cap);
+void bs_plume_shadow_bind(id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> ce,
+                          const BsPlumeShadow *sh, id<MTLBuffer> objects);
+void bs_plume_shadow_commit(void);
+void bs_plume_shadow_discard(void);
+void bs_plume_shadow_forget(void);
 typedef struct {
     simd_float4 r0, r1, r2, center, halfExt, vel, omega;
 } BsMovingObb;
@@ -75,7 +91,11 @@ enum {
     BsPlumeWaveletTurb = BS_PLUME_WAVELET_TURB,
     BsPlumeCombustion = BS_PLUME_COMBUSTION,
     BsPlumeAetherSimMask = BS_PLUME_OPEN_BOUNDS | BS_PLUME_MULTIGRID | BS_PLUME_FLOW_MAP |
-                           BS_PLUME_SCALE_INVARIANT | BS_PLUME_STEAM_ONLY | BS_PLUME_ADVECT_REFLECT,
+                           BS_PLUME_SCALE_INVARIANT | BS_PLUME_STEAM_ONLY | BS_PLUME_ADVECT_REFLECT |
+                           BS_PLUME_WAVELET_TURB | BS_PLUME_COMBUSTION,
+    BsPlumeFmAnchors = 2,
+    BsAetherFmHoldIdx = BsPlumeFmAnchors,
+    BsAetherFmSnapCount = BsPlumeFmAnchors + 1,
     BsReferenceBounces = 256,
     BsAetherMaxBounces = 64,
 };
@@ -84,12 +104,15 @@ bool bs_aether_clear_fuel(id<MTLCommandBuffer> cb,id<MTLTexture> field,char *err
 bool bs_impact_light_field(id<MTLCommandBuffer> cb, const BsFireBox *box, float age, float diameter,
                            id<MTLTexture> field, char *err, size_t cap);
 NSString *bs_aether_vol_msl(void);
+BsMetalDigest bs_plume_library_digest(void);
 void bs_aether_forget(void);
 void bs_aether_forget_slot(unsigned slot);
 void bs_aether_select_slot(unsigned slot);
 bool bs_aether_init(id<MTLLibrary> lib, const BsFireBox *box, unsigned flags, unsigned mode,
-                    bool hasMoving, bool hasSettle, char *err, size_t cap);
+                    bool hasMoving, bool hasSettle, bool hasVisc, char *err, size_t cap);
 void bs_aether_reset_flowmap(id<MTLCommandBuffer> cb, const BsFireBox *box);
+bool bs_aether_fm_save(id<MTLCommandBuffer> cb, unsigned snapIdx, int tick, bool bothTex, char *err, size_t cap);
+bool bs_aether_fm_restore(id<MTLCommandBuffer> cb, unsigned snapIdx, int tick, bool bothTex, char *err, size_t cap);
 typedef struct {
     const BsFireBox *box;
     int step;
@@ -101,6 +124,7 @@ typedef struct {
     id<MTLComputePipelineState> reactPipe;
     const BsMovingObbSet *moving;
     id<MTLTexture> meshVel;
+    float viscosity;
 } BsAetherStepSpec;
 
 typedef struct {
@@ -112,15 +136,18 @@ typedef struct {
     id<MTLTexture> restA0, restB0, restA1, restB1;
     id<MTLTexture> bodyA, bodyB, volume, scatter;
     id<MTLBuffer> lights;
+    const BsPlumeShadow *shadow;
     int halfIdx;
     bool doLight;
+    bool copyPrefilter;
 } BsAetherShadeSpec;
 
 typedef struct {
     const BsFireBox *box;
     BsAetherUni *au;
     id<MTLTexture> dMip, shape, bodyA, bodyB, scatter, outDir;
-    id<MTLBuffer> lights;
+    id<MTLBuffer> lights, objects;
+    const BsPlumeShadow *shadow;
 } BsAetherR5Spec;
 
 bool bs_aether_step(id<MTLCommandBuffer> cb, const BsAetherStepSpec *spec, char *err, size_t cap);

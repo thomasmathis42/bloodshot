@@ -22,25 +22,70 @@ pub fn verify_picture_with_spec<Rig: Painter, T: ui.engine.TextSystem>(
     text: T,
     config: VerifyConfig,
 ) -> VerifyReport needs { TextHost } fails { Error } {
+    verify_picture_for_shutter(scene, spec, false, text, config)?
+}
+
+/// Like `verify_picture_with_spec`, but lets `ShutterMode.Auto` callers evaluate shutter checks
+/// against `adaptive_samples_for_disp` (while keeping `Stage.shutter_s` intact for `Scene3D`).
+priv fn verify_picture_for_shutter<Rig: Painter, T: ui.engine.TextSystem>(
+    scene: Scene<Rig>,
+    spec: CanvasSpec,
+    adaptive_shutter: bool,
+    text: T,
+    config: VerifyConfig,
+) -> VerifyReport needs { TextHost } fails { Error } {
     let slots: Vec<u8> = []
     for i in 0..scene.fonts.len() { slots.push(scene.fonts[i].slot) }
     let faces = FaceTables.measure(slots.view_of())
-    verify_frames(scene, spec, text, config, move faces)?
+    verify_frames(scene, spec, adaptive_shutter, text, config, move faces)?
 }
 
 priv fn eval_into_slot<Rig: Painter, T: ui.engine.TextSystem>(
     scene: Scene<Rig>,
     text: T,
+    adaptive_shutter: bool,
     mut slot: FrameSlot,
     mut st: VisualAuditState,
     mut ring: FrameRing,
-) fails { Error } {
-    eval_scene_frame_into(scene, slot.f, slot.t_ns, text, mut st.stage, mut slot.slab, mut st.scratch, mut slot.fb)
+) needs { TextHost } fails { Error } {
+    let auto_open = adaptive_shutter && st.stage.output.shutter_deg > 0u16
+    if st.audit.tables.faces.is_empty() && !auto_open {
+        eval_scene_frame_into(scene, slot.f, slot.t_ns, text, mut st.stage, mut slot.slab, mut st.scratch, mut slot.fb)
+    } else {
+        // Refit `draw_text` (and paired rise/roll masks) against the registered faces' real
+        // advances before encoding, matching `eval_scene_frame_host_into` and `measured_run_w`.
+        provide { NoHostPlace } {
+            let prep = eval_scene_frame_prepare(
+                scene, EvalTick { frame: slot.f, t_ns: slot.t_ns }, text,
+                mut st.stage, mut slot.slab, mut st.scratch,
+            )
+            if !st.audit.tables.faces.is_empty() && !st.stage.auto_text.is_empty()
+                && apply_registered_line_widths(slot.slab.v.decl, mut st.audit.tables, mut slot.slab.laid) {
+                stage_apply_auto_text(st.stage, slot.slab.v.decl, mut slot.slab.laid)
+                commit_with_scratch(slot.slab.v.decl, slot.slab.laid, slot.t_ns, mut st.scratch, mut slot.slab.shown)
+                st.stage.apply_bleeds(slot.slab.v.decl, slot.t_ns, mut slot.slab.shown)
+            }
+            // Under adaptive 2D shutter, moving frames render with `n_sub > 1`, so `auto_glide`
+            // uses the shutter-safe `loose` envelope without zeroing `Stage.shutter_s` for 3D.
+            let shutter_active = prep.shutter_active || (auto_open && st.stage.scene3d.params.is_empty())
+            let fin = EvalFinishSpec {
+                cam_pose: eval_cam_pose(scene, st.stage, slot.t_ns), auto_glide: scene.auto_glide,
+                auto_slots: prep.auto_slots, shutter_active, pass: bloodshot.gpu.LayerPass.All,
+            }
+            eval_scene_frame_finish(fin, [], mut st.stage, mut slot.slab, mut slot.fb)
+        }
+    }
     st.stage.scene3d.patch.check()?
     check_scene3d_meshes(st.stage.scene3d, scene.geometry.spans.len() / 4, slot.f)?
+    check_scene3d_transforms(st.stage.scene3d, scene.geometry.vertices.view_of(), scene.geometry.spans.view_of(), slot.f)?
     check_scene3d_materials(st.stage.scene3d, slot.f)?
     slot.dropped = st.stage.dropped
+    slot.has_3d = st.stage.scene3d.params.len() > 0
+    ring.next.clear()
+    ui.engine.grow_vec(mut ring.next, std.num.min<u64>(slot.slab.v.decl.len(), slot.slab.shown.id.len()))
     capture_tracked_nodes(slot.slab.v.decl, slot.slab.shown, st.stage, mut ring.next)
+    ring.runs_next.clear()
+    ui.engine.grow_vec(mut ring.runs_next, slot.fb.runs.len())
     capture_tracked_runs(slot.slab.v.decl, slot.slab.shown, slot.fb, st.stage.layers, mut ring.runs_next)
     ring.index_next()
     ring.t_next = slot.t_ns
@@ -52,10 +97,11 @@ priv fn eval_into_slot<Rig: Painter, T: ui.engine.TextSystem>(
 priv fn verify_frames<Rig: Painter, T: ui.engine.TextSystem>(
     scene: Scene<Rig>,
     spec: CanvasSpec,
+    adaptive_shutter: bool,
     text: T,
     cfg: VerifyConfig,
     move tables: FaceTables,
-) -> VerifyReport fails { Error } {
+) -> VerifyReport needs { TextHost } fails { Error } {
     let total = total_frames_for(scene.duration_ns, spec.fps)
     let end_f = match cfg.to_frame {
         .Some(e) => std.num.min<u64>(e, total)
@@ -77,32 +123,30 @@ priv fn verify_frames<Rig: Painter, T: ui.engine.TextSystem>(
     let st = VisualAuditState {
         stage: Stage.for_spec(scene.tl.clone(), spec)
         scratch: EvalScratch.new()
-        av: AuditView.new()
-        run_advs: Vec.with_capacity(VERIFY_NODE_CAP)
-        audit_warns: []
-        word_hits: []
-        tally: VisualTally { gpu_peak: bloodshot.gpu.Budget.zero() }
-        defects: DefectLog { items: [], cap: std.num.max<u64>(cfg.max_defects, 1) }
-        audit_cfg: ui.AuditConfig { viewport: page, check_all_text_runs: true }
-        tables: move tables
+        audit: FrameAuditScratch {
+            view: AuditView.new()
+            run_advances: Vec.with_capacity(VERIFY_NODE_CAP)
+            tally: VisualTally { gpu_peak: bloodshot.gpu.Budget.zero() }
+            defects: DefectLog { items: [], capacity: std.num.max<u64>(cfg.max_defects, 1) }
+            audit_config: ui.AuditConfig { viewport: page, check_all_text_runs: true }
+            tables: move tables
+        }
     }
     let ring = FrameRing.new(VERIFY_NODE_CAP)
-    let verdict = Verdict.blank()
-    verdict.frames = end_f - start_f
+    let reversals = ReversalTally {}
+    reversals.verdict.frames = end_f - start_f
 
     let frames_evaluated: u64 = 0
     let frames_checked: u64 = 0
     let clip_close_races: u64 = 0
-    let oscillations: u64 = 0
     let shutter = ShutterTally {}
-    let tj = TextJitterCounts {}
     let skipped_bits: u32 = 0u32
     let scale_f: f32 = spec.scale.factor().to_f32()
 
     if start_f < end_f {
         slot_cur.f = start_f
         slot_cur.t_ns = frame_to_ns(start_f, spec.fps)
-        eval_into_slot(scene, text, mut slot_cur, mut st, mut ring)?
+        eval_into_slot(scene, text, adaptive_shutter, mut slot_cur, mut st, mut ring)?
         skipped_bits = skipped_bits | scene3d_metal_only_bits(st.stage.scene3d)
         frames_evaluated += 1
     }
@@ -114,11 +158,11 @@ priv fn verify_frames<Rig: Painter, T: ui.engine.TextSystem>(
 
         if idx % 2 == 0 {
             audit_scene_frame(scene, text, cfg, mut slot_cur, mut st)
-            if cfg.fail_fast && !st.defects.items.is_empty() { break }
+            if cfg.fail_fast && !st.audit.defects.items.is_empty() { break }
             if f + 1 < end_f {
                 slot_next.f = f + 1
                 slot_next.t_ns = frame_to_ns(f + 1, spec.fps)
-                eval_into_slot(scene, text, mut slot_next, mut st, mut ring)?
+                eval_into_slot(scene, text, adaptive_shutter, mut slot_next, mut st, mut ring)?
                 skipped_bits = skipped_bits | scene3d_metal_only_bits(st.stage.scene3d)
                 frames_evaluated += 1
             } else {
@@ -128,11 +172,11 @@ priv fn verify_frames<Rig: Painter, T: ui.engine.TextSystem>(
             }
         } else {
             audit_scene_frame(scene, text, cfg, mut slot_next, mut st)
-            if cfg.fail_fast && !st.defects.items.is_empty() { break }
+            if cfg.fail_fast && !st.audit.defects.items.is_empty() { break }
             if f + 1 < end_f {
                 slot_cur.f = f + 1
                 slot_cur.t_ns = frame_to_ns(f + 1, spec.fps)
-                eval_into_slot(scene, text, mut slot_cur, mut st, mut ring)?
+                eval_into_slot(scene, text, adaptive_shutter, mut slot_cur, mut st, mut ring)?
                 skipped_bits = skipped_bits | scene3d_metal_only_bits(st.stage.scene3d)
                 frames_evaluated += 1
             } else {
@@ -155,29 +199,33 @@ priv fn verify_frames<Rig: Painter, T: ui.engine.TextSystem>(
             here: hard_cut.here || raw_whip.here,
             ahead: hard_cut.ahead || raw_whip.ahead,
         }
-        lint_ring_frame(ring, f, end_f, page, cfg, cut, mut verdict)
+        lint_ring_frame(ring, f, end_f, page, cfg, cut, mut reversals.verdict)
         if cfg.check_text_jitter {
-            lint_text_runs(ring, f, scale_f, cut, mut tj, mut st.defects)
+            lint_text_runs(ring, f, scale_f, cut, mut reversals.text_jitter, mut st.audit.defects)
         }
         if cfg.check_clip_close_race && !hard_cut.here && !hard_cut.back {
-            lint_clip_close_race(ring, f, mut clip_close_races, mut st.defects)
+            lint_clip_close_race(ring, f, mut clip_close_races, mut st.audit.defects)
         }
-        lint_reversals_frame(ring, f, end_f, scale_f, cfg, cut, mut verdict, mut tj, mut oscillations, mut st.defects)
+        let rev_spec = ReversalFrameSpec { frame: f, total_frames: end_f, scale: scale_f, cut }
+        lint_reversals_frame(ring, rev_spec, cfg, mut reversals, mut st.audit.defects)
         if cfg.check_shutter {
+            let cur_has_3d = if idx % 2 == 0 { slot_cur.has_3d } else { slot_next.has_3d }
             let sf = ShutterFrame {
                 f, total_frames: end_f, scale: scale_f, samples: spec.shutter_samples, deg: spec.shutter_deg, cut,
+                adaptive: adaptive_shutter && !cur_has_3d,
             }
-            lint_shutter_frame(ring, sf, cfg, mut shutter, mut st.defects)
+            lint_shutter_frame(ring, sf, cfg, mut shutter, mut st.audit.defects)
         }
-        let has_motion = Verdict.findings(verdict) > 0 || Verdict.pads_total(verdict) > 0
-        if cfg.fail_fast && (!st.defects.items.is_empty() || has_motion) {
+        let has_motion = Verdict.findings(reversals.verdict) > 0 || Verdict.pads_total(reversals.verdict) > 0
+        if cfg.fail_fast && (!st.audit.defects.items.is_empty() || has_motion) {
             break
         }
     }
+    let ReversalTally { verdict, text_jitter: tj, oscillations } = move reversals
     verdict.frames = frames_checked
-    let defects = move st.defects
-    let tally = st.tally
-    let word_hits = move st.word_hits
+    let defects = move st.audit.defects
+    let tally = st.audit.tally
+    let word_hits = move st.audit.word_hits
 
     for r in 0..LINT_RULE_COUNT {
         if verdict.counts[r] > 0 && defects.has_room() {
@@ -226,6 +274,7 @@ priv fn verify_frames<Rig: Painter, T: ui.engine.TextSystem>(
         dlog.push(" (caps ${bloodshot.gpu.GPU_MAX_TRIS}/${bloodshot.gpu.GPU_MAX_QUADS}")
         dlog.push("/${bloodshot.gpu.GPU_MAX_STROKES}/${bloodshot.gpu.GPU_MAX_SHADER_RECTS})\n")
     }
+    if tally.missing_scene_fonts > 0 { dlog.push("  ${ExtraRule.MissingSceneFont.slug()}: count=${tally.missing_scene_fonts}\n") }
     if clip_close_races > 0 { dlog.push("  ${ExtraRule.ClipCloseRace.slug()}: count=$clip_close_races\n") }
     if shutter.strobe_risk > 0 {
         dlog.push("  ${ExtraRule.BlurStrobeRisk.slug()}: count=${shutter.strobe_risk}")
@@ -250,6 +299,7 @@ priv fn verify_frames<Rig: Painter, T: ui.engine.TextSystem>(
         text_jitter_counts: tj
         dropped_shapes: tally.dropped_shapes
         gpu_cap_exceeded: tally.gpu_cap_exceeded
+        missing_scene_fonts: tally.missing_scene_fonts
         gpu_peak
         clip_close_races
         blur_strobe_risk: shutter.strobe_risk

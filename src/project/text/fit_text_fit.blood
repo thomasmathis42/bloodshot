@@ -141,15 +141,7 @@ priv fn proj_ft_fit_glyph(source: PJson, sizes: Vec<ProjFtSize>, box: PJson, pla
     fail p
 }
 priv fn proj_ft_read_json_project(path: str) -> PJson needs { std.sys.Fs } fails { ProjError } {
-    let text = try {
-        std.sys.Fs.read_text(path)?
-    } catch {
-        std.sys.IoError { kind, .. } => {
-            fail proj_failed(proj_io_errno_message(kind, path, "cannot read file: $path"))
-        }
-        std.Malformed { .. } => fail proj_failed("invalid UTF-8 in file: $path")
-    }
-    proj_parse_json(text)?
+    proj_read_json_file(path)?
 }
 priv fn proj_ft_fit_path(options: PJson) -> PJson
     needs { std.sys.Fs, std.sys.Process, Host, TextHost } fails { ProjError } {
@@ -315,7 +307,7 @@ priv fn proj_ft_fit_rect(options: PJson) -> PJson
     }
     let forder: Vec<u64> = []
     for i in 0..forced_list.len() { forder.push(i) }
-    forder.sort_by(|a: u64, b: u64| -> Ordering { proj_str_cmp(forced_list[a], forced_list[b]) })
+    forder.sort_by { a: u64, b: u64 => proj_str_cmp(forced_list[a], forced_list[b]) }
     let labels: Vec<str> = []
     for i in 0..plan_texts.len() { labels.push(plan_texts[i].clone()) }
     for oi in 0..forder.len() { labels.push(forced_list[forder[oi]].clone()) }
@@ -522,14 +514,14 @@ priv fn proj_dispatch_fit_text(args: [str]) -> str
             i += 1u64
             continue
         } else if a == "-" || !a.starts_with("-") {
-            if option_s.is_some() { fail proj_delegate("fit-text unexpected $a") }
+            if option_s.is_some() { fail project_usage("unrecognized argument: $a") }
             option_s = .Some(a.clone())
         } else {
-            fail proj_delegate("fit-text arg $a")
+            fail project_usage("unrecognized argument: $a")
         }
         i += 1u64
     }
-    let .Some(opt) = option_s else { fail proj_delegate("fit-text missing options") }
+    let .Some(opt) = option_s else { fail project_usage("the following arguments are required: options") }
     let parsed = if opt == "-" { proj_parse_json(proj_read_stdin_text()?)? }
         else if proj_ft_looks_json(opt) { proj_parse_json(opt)? }
         else { proj_read_json_file(opt)? }

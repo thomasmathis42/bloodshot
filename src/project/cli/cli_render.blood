@@ -5,11 +5,57 @@
 /// proofs and EXR sequence exports.
 namespace bloodshot
 
+/// Creates a private `.motion-*` staging directory inside `parent` using the host OS bridge so
+/// Windows applies a protected owner-only DACL instead of inheriting broad NTFS write ACEs.
+priv fn create_private_stage_dir(parent: str, pid: i32, nonce: u64) -> str
+    needs { Host } fails { ProjError } {
+    let flavor = std.path.host_flavor()
+    for attempt in 0..1000u64 {
+        let dir = std.path.join_in(flavor, parent, ".motion-$pid-$nonce-$attempt")
+        let rc = proj_os_dir_mkdir(-1i32, dir, 448u32)
+        if rc == 0i64 { return dir }
+        if rc != PROJ_PERR_EXIST {
+            fail proj_failed("cannot create temporary directory in $parent")
+        }
+    }
+    fail proj_failed("cannot create temporary directory in $parent")
+}
+
+/// Reject unsupported HDR/log `color_transfer` tags on visible video clips overlapping
+/// `[start, end)` (including referenced child comps) before launching a BT.709 render.
+priv fn check_bt709_clip_transfers(clips: [PJson], media: [ProjMediaMetadata],
+    children: [ProjChildComp], start: i64, end: i64, mut seen: Set<str>) fails { ProjError } {
+    for ci in 0..clips.len() {
+        let clip = clips[ci]
+        let at = pjson_get_i64(clip, "at") ?? 0
+        let clip_end = at + (pjson_get_i64(clip, "duration") ?? 0)
+        if clip_end <= start || at >= end { continue }
+        if !pjson_truthy(pjson_get(clip, "video") ?? PJson.Bool(true)) { continue }
+        if !pjson_truthy(pjson_get(clip, "opacity") ?? PJson.Int(1)) { continue }
+        let src = pjson_get_str(clip, "src") ?? ""
+        let .Some(mi) = proj_media_index(media, src) else { continue }
+        let item = media[mi]
+        if item.is_comp {
+            if seen.insert(item.path.clone()) {
+                if proj_find_child_comp(children, item.path) is .Some(ki) {
+                    let child = children[ki]
+                    let child_clips = pjson_arr_items(pjson_get(child.doc, "clips") ?? PJson.Null)
+                    let child_end = proj_extent(pjson_clone(child.doc))
+                    check_bt709_clip_transfers(child_clips.view_of(), child.media.view_of(),
+                        children, 0, child_end, mut seen)?
+                }
+            }
+            continue
+        }
+        let _ = bt709_input_transfer(item)?
+    }
+}
+
 /// Exact `bloodshot project still|render` reply: `ok: true` envelope with byte-exact fields.
 priv fn proj_dispatch_render(args: [str]) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, Host, TextHost }
     fails { ProjError } {
-    if args.len() == 0 { fail proj_delegate("no verb") }
+    if args.len() == 0 { fail project_usage("missing command verb") }
     let verb = args[0]
     if verb != "still" && verb != "render" { fail proj_delegate("verb $verb") }
     let a = proj_cr_parse_args(args)?
@@ -74,8 +120,10 @@ priv fn proj_dispatch_render(args: [str]) -> str
             }
         }
     }
+    let promote_translucent = any_translucent
+        && clips_support_native_video(clips.view_of(), val.media.view_of())
     let engine: str = if engine_arg == "auto" {
-        if compositing || any_translucent { "metal" } else { "ffmpeg" }
+        if compositing || promote_translucent { "metal" } else { "ffmpeg" }
     } else {
         engine_arg.clone()
     }
@@ -108,7 +156,7 @@ priv fn proj_dispatch_render(args: [str]) -> str
     let base_expected = if a.base is .Some(bs) { bs.clone() } else { "" }
     let base = proj_check_base(pjson_clone(doc), base_expected)?
     let start_text = if still {
-        if a.at is .Some(s) { s.clone() } else { fail proj_delegate("still missing --at") }
+        if a.at is .Some(s) { s.clone() } else { fail project_usage("the following arguments are required: --at") }
     } else { a.start.clone() }
     let start = proj_frame_at(start_text, pjson_clone(doc))?
     let extent = proj_extent(pjson_clone(doc))
@@ -163,6 +211,11 @@ priv fn proj_dispatch_render(args: [str]) -> str
         || codec == "h264_vaapi" || codec == "hevc_vaapi"
     proj_require(!(draft || delivery) || two_pass || hardware_codec, "codec",
         "use a hardware encoder for draft or delivery, or --codec hevc with --max-bytes")?
+    let promote_many = engine_arg == "auto" && engine == "ffmpeg"
+        && should_promote_many_clips(clips.view_of(), val.media.view_of(),
+            start, end, std.os.target_os())
+    engine = promote_many_clip_engine(engine_arg, engine, codec, quality,
+        promote_many, std.os.target_os())
     proj_require((engine != "metal" && engine != "vulkan") || codec != "h264" || quality > 0,
         "quality", "native h264 needs CRF 1..51")?
     if !still && !sequence {
@@ -203,6 +256,11 @@ priv fn proj_dispatch_render(args: [str]) -> str
         return proj_json_encode(proj_wrap_ok(pjson_obj_entries(seq_res)))?
     }
 
+    if !linear {
+        let seen_comps = Set.new<str>()
+        check_bt709_clip_transfers(clips.view_of(), val.media.view_of(),
+            val.children.view_of(), start, end, mut seen_comps)?
+    }
     let started_ns = std.sys.Clock.now()
     proj_cr_destination_check(out, a.replace, protected.view_of())?
     let parent = proj_sv_parent(out)
@@ -210,7 +268,7 @@ priv fn proj_dispatch_render(args: [str]) -> str
         std.sys.IoError { .. } => fail proj_failed("cannot create output directory: $parent")
     }
     let (pid, nonce): (i32, u64) = std.sys.Fs.temp_seed("motion")
-    let dir = proj_sv_temp_dir(parent, pid, nonce)?
+    let dir = create_private_stage_dir(parent, pid, nonce)?
     defer { std.sys.Fs.remove_tree(dir) ?? () }
     let staged = std.path.join_in(std.path.host_flavor(), dir, "output${proj_sv_suffix(out)}")
 
@@ -376,7 +434,7 @@ priv fn proj_dispatch_render(args: [str]) -> str
     let lfd = proj_sv_lock(parent)?
     defer std.sys.close_quiet(move lfd)
     if proof { let _ = proj_check_base(proj_read_json_file(path)?, base)? }
-    proj_sv_publish(staged, out, a.replace)?
+    publish_staged_output(staged, out, a.replace)?
     let packed: Vec<PJsonEntry> = []
     pjson_obj_push(mut packed, "ok", PJson.Bool(true))
     let result_entries = pjson_obj_entries(PJson.Obj(move result))

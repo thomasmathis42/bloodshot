@@ -19,3 +19,6 @@ After [setup](setup.md), set `SCENE` to a short name from the list.
 
 Use `beats` for stills. See [First film](../skills/bloodshot/references/first-film.md)
 to register a scene.
+
+Copper Relay creates a temporary WAV only when audio is needed.
+Use `--audio-out target/audio.wav` to keep a copy.

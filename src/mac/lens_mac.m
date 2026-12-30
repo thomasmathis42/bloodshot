@@ -13,7 +13,8 @@
 //                               reaches the pixel), so the focal plane stays razor sharp and nothing
 //                               sharp leaks into the defocused field. Then the optical vignette, the
 //                               upright HUD layer (premultiplied, linear) composited on top, and
-//                               linear -> sRGB with screen-static TPDF IGN dither into BGRA8.
+//                               linear -> sRGB with screen-static TPDF IGN dither into BGRA8 (or
+//                               unquantized, unclamped linear RGBA for RGBA16Float/RGBA32Float).
 //
 // The device, queue and pipeline compiler are the shared runtime's (metal_shared.h); the library
 // is compiled once from the source below and the size-keyed textures are reused across frames.
@@ -55,7 +56,7 @@ typedef struct {
     float a[4];    // focal_len, zoom, aspect, bokeh_px
     float b[4];    // focus_u, focus_v, screen_u, screen_v
     float c[4];    // focus_band, dof_slope, vignette, sheen
-    uint32_t d[4]; // width, height, has_hud, unused
+    uint32_t d[4]; // width, height, has_hud, float_out
 } BsLensGpu;
 
 _Static_assert(sizeof(BsLensGpu) == 112, "BsLensGpu must be 112 bytes");
@@ -314,6 +315,11 @@ static NSString *const kBsLensMslSource = @
 "        }\n"
 "        if (p.d.z != 0u) col = h.rgb + (1.0f - h.a) * col;\n"
 "    }\n"
+"    if (p.d.w != 0u) {\n"
+"        // Stay in linear light (unclamped above 1.0) for the float canvas; film_output encodes once.\n"
+"        dst.write(float4(col, 1.0f), gid);\n"
+"        return;\n"
+"    }\n"
 "    float delta = bs_tpdf(gid);\n"
 "    float r8 = clamp(floor(bs_lin_to_srgb(col.r) * 255.0f + delta + 0.5f), 0.0f, 255.0f) * (1.0f / 255.0f);\n"
 "    float g8 = clamp(floor(bs_lin_to_srgb(col.g) * 255.0f + delta + 0.5f), 0.0f, 255.0f) * (1.0f / 255.0f);\n"
@@ -365,9 +371,13 @@ static NSString *lens_msl(void) {
 }
 
 static bool lens_ensure_pipelines(void) {
-    if (!g_lens.warp) g_lens.warp = bs_metal_compile_pipeline(lens_msl(), @"lens_warp_coc", g_lens.err, sizeof(g_lens.err));
-    if (g_lens.warp && !g_lens.resolve) {
-        g_lens.resolve = bs_metal_compile_pipeline(lens_msl(), @"lens_bokeh_resolve", g_lens.err, sizeof(g_lens.err));
+    if (!g_lens.warp || !g_lens.resolve) {
+        static NSString *const names[2] = { @"lens_warp_coc", @"lens_bokeh_resolve" };
+        id<MTLComputePipelineState> built[2] = { nil, nil };
+        if (!bs_metal_compile_pipelines(lens_msl(), "lens", names, 2, built, g_lens.err, sizeof(g_lens.err)))
+            return false;
+        g_lens.warp = built[0];
+        g_lens.resolve = built[1];
     }
     return g_lens.warp && g_lens.resolve && bs_metal_queue();
 }
@@ -569,6 +579,8 @@ bool bs_lens_encode_tex(
     if (ok) {
         BsLensGpu g;
         lens_fill_gpu(&g, params, width, height);
+        g.d[3] = (dst_unorm.pixelFormat == MTLPixelFormatRGBA16Float
+                  || dst_unorm.pixelFormat == MTLPixelFormatRGBA32Float) ? 1u : 0u;
         const bool first = (blur_flags & BS_BLUR_FIRST) != 0u;
         BsLensCache *use = NULL;
         if (cache && (!lens_cache_eligible(&g, hud_srgb, dst_unorm, blur_flags)

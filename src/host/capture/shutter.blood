@@ -33,13 +33,17 @@ pub struct BlurConfig {
     pub mode: ShutterMode = default_shutter_mode()
     pub kernel: ShutterKernel = ShutterKernel.Hann
     pub dither: bool = true
+    /// When true on a fixed multi-tap `mode` (set by export presets, cleared by explicit
+    /// `--shutter-samples` or `--shutter-range`), frames whose `Scene3D` already blurs in-path
+    /// stay at 1 outer tap.
+    pub yield_to_scene3d: bool = false
 }
 
 // ── Stateless 3-frame adaptive shutter sampling ──────────────────────────────────────────────────
 
 /// Effective 3-frame displacement (`L_eff = max(L(f), 0.88 * L(f-1), 0.88 * L(f+1))`) preventing
 /// harsh sample-count chatter across consecutive frames while staying strictly stateless.
-@inline @budget(max_heap_allocs: 0)
+@inline
 pub fn effective_disp_3frame(l_prev: f32, l_cur: f32, l_next: f32) -> f32 {
     let a = l_prev * 0.88
     let b = l_next * 0.88
@@ -47,22 +51,6 @@ pub fn effective_disp_3frame(l_prev: f32, l_cur: f32, l_next: f32) -> f32 {
     if m0 > b { m0 } else { b }
 }
 
-/// Maps peak physical-pixel shutter displacement `l_eff_px` to `N in {1, 2, 4, 8, 16}`
-/// (strictly `1` when `l_eff_px < 0.35 px`).
-@inline @budget(max_heap_allocs: 0)
-pub fn adaptive_samples_for_disp(l_eff_px: f32) -> SubSamples {
-    if !(l_eff_px >= 0.35) {
-        SubSamples(1u8)
-    } else if l_eff_px < 2.0 {
-        SubSamples(2u8)
-    } else if l_eff_px < 6.0 {
-        SubSamples(4u8)
-    } else if l_eff_px < 14.0 {
-        SubSamples(8u8)
-    } else {
-        SubSamples(16u8)
-    }
-}
 
 @derive(Copy)
 priv struct ProbeMotion {
@@ -105,6 +93,29 @@ pub fn AdaptiveProbe.new(tl: CompiledTimeline, spec: CanvasSpec) -> AdaptiveProb
     }
 }
 
+/// Resets per-window caches on a `RenderSession` before rendering a new range so rig,
+/// geometry, or timeline edits between ranges match a fresh session. Keeps all scratch
+/// buffer capacities intact; unedited sequential ranges stay bit-identical.
+priv fn reset_render_window_caches(
+    mut probe: AdaptiveProbe,
+    mut eval: EvalHarness,
+    mut prev_hash: Option<FrameHash>,
+    tl: CompiledTimeline,
+) {
+    prev_hash = .None
+    probe.cache_valid = [false; 4]
+    for slot in mut eval.stage.probe_slots {
+        slot.valid = false
+        slot.t_ns = 0u64
+        slot.used = 0u64
+        slot.runs.clear()
+    }
+    eval.stage.probe_clock = 0u64
+    eval.stage.auto_glide_anchor_ns = .None
+    eval.stage.tl = tl.clone()
+    probe.stage.tl = tl.clone()
+}
+
 @inline @budget(max_heap_allocs: 0)
 priv fn combine_adaptive_samples(l_prev: ProbeMotion, l_cur: ProbeMotion, l_next: ProbeMotion) -> SubSamples {
     if l_cur.has_3d { return SubSamples(1u8) }
@@ -112,6 +123,39 @@ priv fn combine_adaptive_samples(l_prev: ProbeMotion, l_cur: ProbeMotion, l_next
     // A custom kernel has no geometric velocity contract. Integrate a
     // changing program at least four times, but trust a faster measured move.
     if n < 4u8 && (l_cur.animated || l_prev.animated || l_next.animated) { SubSamples(4u8) } else { n }
+}
+
+priv fn probe_shutter_span(
+    cuts: [u64], duration_ns: u64, spec: CanvasSpec, center_ns: u64,
+) -> Option<(bool, u64, u64)> {
+    if spec.shutter_deg == 0u16 { return .None }
+    let open_ns = frame_step_ns(spec.fps) * spec.shutter_deg.to_u64() / 360
+    if open_ns == 0 { return .None }
+    let wrap = loop_seam_open(spec, cuts, duration_ns)
+    let (t_open, span) = if wrap {
+        let (back, fwd) = loop_shutter_reach(cuts, duration_ns, center_ns, spec)
+        (wrap_sub_ns(center_ns, back, duration_ns), back + fwd)
+    } else {
+        let (a, b) = ShotWindow.at(cuts, center_ns).span(center_ns, spec)
+        (a, b - a)
+    }
+    .Some((wrap, t_open, span))
+}
+
+priv fn fold_probe_tap(
+    k: u64, mut probe: AdaptiveProbe, mut animated: bool, mut max_chord: f32, mut sum_step: f32,
+) {
+    if k == 0 {
+        copy_probe_snap(probe.snap_cur, mut probe.snap_base)
+        copy_probe_snap(probe.snap_cur, mut probe.snap_prev)
+        return
+    }
+    if shader_changed(probe.snap_base, probe.snap_cur) { animated = true }
+    let dc = max_snap_disp_pt(probe.snap_base, probe.snap_cur)
+    let ds = max_snap_disp_pt(probe.snap_prev, probe.snap_cur)
+    if dc > max_chord { max_chord = dc }
+    sum_step += ds
+    copy_probe_snap(probe.snap_cur, mut probe.snap_prev)
 }
 
 /// Probes peak 4-corner physical-pixel displacement centered on `center_ns` using 5 evenly-spaced
@@ -125,18 +169,15 @@ priv fn probe_motion_at_ns<Rig: Painter, T: ui.engine.TextSystem>(
     text: T,
     mut probe: AdaptiveProbe,
 ) -> ProbeMotion needs { EvalPlace } {
-    if spec.shutter_deg == 0u16 { return ProbeMotion {} }
-    let step = frame_step_ns(spec.fps)
-    let open_ns = step * spec.shutter_deg.to_u64() / 360
-    if open_ns == 0 { return ProbeMotion {} }
-    let (t_open, t_close) = ShotWindow.at(scene.cuts, center_ns).span(center_ns, spec)
-    let span = t_close - t_open
-
+    let .Some((wrap, t_open, span)) = probe_shutter_span(scene.cuts, scene.duration_ns, spec, center_ns) else {
+        return ProbeMotion {}
+    }
     let animated = false
     let max_chord: f32 = 0.0
     let sum_step: f32 = 0.0
     for k in 0u64..5u64 {
-        let tk = t_open + (span * k) / 4
+        let off = (span * k) / 4
+        let tk = if wrap { wrap_add_ns(t_open, off, scene.duration_ns) } else { t_open + off }
         eval_scene_frame_single_with(
             scene, frame, tk, text,
             mut probe.stage, mut probe.slab, mut probe.scratch, mut probe.fb,
@@ -146,18 +187,41 @@ priv fn probe_motion_at_ns<Rig: Painter, T: ui.engine.TextSystem>(
         if probe.stage.scene3d.params.len() > 0 {
             return ProbeMotion { has_3d: true }
         }
-        if k == 0 {
-            record_probe_snap(probe.slab.shown, probe.fb, probe.stage, mut probe.snap_base)
-            copy_probe_snap(probe.snap_base, mut probe.snap_prev)
+        record_probe_snap(probe.slab.shown, probe.fb, probe.stage, mut probe.snap_cur)
+        fold_probe_tap(k, mut probe, mut animated, mut max_chord, mut sum_step)
+    }
+    let disp_pt = if sum_step > max_chord { sum_step } else { max_chord }
+    ProbeMotion { pixels: disp_pt * spec.scale.factor().to_f32(), animated }
+}
+
+/// Like `probe_motion_at_ns`, reusing a 2D `center_eval` already drawn at `(frame, center_ns)`
+/// whenever a probe tap lands on `center_ns` so unclipped 2D frames and frame 0 add no extra draw.
+priv fn probe_motion_with_center<Rig: Painter, T: ui.engine.TextSystem>(
+    scene: Scene<Rig>, spec: CanvasSpec, frame: u64, center_ns: u64,
+    text: T, center_eval: EvalHarness, reuse_center: bool, mut probe: AdaptiveProbe,
+) -> ProbeMotion needs { EvalPlace } {
+    let .Some((wrap, t_open, span)) = probe_shutter_span(scene.cuts, scene.duration_ns, spec, center_ns) else {
+        return ProbeMotion {}
+    }
+    let animated = false
+    let max_chord: f32 = 0.0
+    let sum_step: f32 = 0.0
+    for k in 0u64..5u64 {
+        let off = (span * k) / 4
+        let tk = if wrap { wrap_add_ns(t_open, off, scene.duration_ns) } else { t_open + off }
+        if reuse_center && tk == center_ns {
+            record_probe_snap(center_eval.slab.shown, center_eval.fb, center_eval.stage, mut probe.snap_cur)
         } else {
+            eval_scene_frame_single_with(
+                scene, frame, tk, text,
+                mut probe.stage, mut probe.slab, mut probe.scratch, mut probe.fb,
+            )
+            if probe.stage.scene3d.params.len() > 0 {
+                return ProbeMotion { has_3d: true }
+            }
             record_probe_snap(probe.slab.shown, probe.fb, probe.stage, mut probe.snap_cur)
-            if shader_changed(probe.snap_base, probe.snap_cur) { animated = true }
-            let dc = max_snap_disp_pt(probe.snap_base, probe.snap_cur)
-            let ds = max_snap_disp_pt(probe.snap_prev, probe.snap_cur)
-            if dc > max_chord { max_chord = dc }
-            sum_step += ds
-            copy_probe_snap(probe.snap_cur, mut probe.snap_prev)
         }
+        fold_probe_tap(k, mut probe, mut animated, mut max_chord, mut sum_step)
     }
     let disp_pt = if sum_step > max_chord { sum_step } else { max_chord }
     ProbeMotion { pixels: disp_pt * spec.scale.factor().to_f32(), animated }
@@ -194,6 +258,57 @@ priv fn probe_frame_displacement_px<Rig: Painter, T: ui.engine.TextSystem>(
     provide { NoHostPlace } { probe_motion(scene, spec, frame, text, mut probe).pixels }
 }
 
+@budget(max_heap_allocs: 0)
+priv fn adaptive_prev_frame(
+    cuts: [u64], duration_ns: u64, spec: CanvasSpec, shot: ShotWindow, frame: u64, total_frames: u64,
+) -> Option<u64> {
+    if frame > 0 {
+        return if frame_to_ns(frame - 1, spec.fps) >= shot.first_ns { .Some(frame - 1) } else { .None }
+    }
+    if total_frames <= 1 || !loop_seam_open(spec, cuts, duration_ns) { return .None }
+    let last = total_frames - 1
+    if ShotWindow.at(cuts, frame_to_ns(last, spec.fps)).last_ns >= duration_ns { .Some(last) } else { .None }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn adaptive_next_frame(
+    cuts: [u64], duration_ns: u64, spec: CanvasSpec, shot: ShotWindow, frame: u64, total_frames: u64,
+) -> Option<u64> {
+    if frame + 1 < total_frames {
+        return if frame_to_ns(frame + 1, spec.fps) <= shot.last_ns { .Some(frame + 1) } else { .None }
+    }
+    if total_frames <= 1 || frame + 1 != total_frames || !loop_seam_open(spec, cuts, duration_ns) { return .None }
+    if shot.last_ns >= duration_ns { .Some(0u64) } else { .None }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn adaptive_prev_ns(
+    cuts: [u64], duration_ns: u64, spec: CanvasSpec, shot: ShotWindow, center_ns: u64, step: u64,
+) -> Option<u64> {
+    if center_ns >= step {
+        let t = center_ns - step
+        return if t >= shot.first_ns { .Some(t) } else { .None }
+    }
+    if shot.first_ns != 0 || step >= duration_ns || !loop_seam_open(spec, cuts, duration_ns) { return .None }
+    let t = wrap_sub_ns(center_ns, step, duration_ns)
+    if ShotWindow.at(cuts, t).last_ns >= duration_ns { .Some(t) } else { .None }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn adaptive_next_ns(
+    cuts: [u64], duration_ns: u64, spec: CanvasSpec, shot: ShotWindow, center_ns: u64, step: u64, total_frames: u64,
+) -> Option<u64> {
+    let wrap = loop_seam_open(spec, cuts, duration_ns)
+    if step <= std.u64.MAX - center_ns {
+        let t = center_ns + step
+        let in_dur = !wrap || t < duration_ns
+        if in_dur && ns_to_frame(t, spec.fps) < total_frames && t <= shot.last_ns { return .Some(t) }
+    }
+    if !wrap || shot.last_ns < duration_ns || step >= duration_ns { return .None }
+    let t = wrap_add_ns(center_ns, step, duration_ns)
+    if ShotWindow.at(cuts, t).first_ns == 0 { .Some(t) } else { .None }
+}
+
 /// Adaptive sample count in {1, 2, 4, 8, 16}, independent of seek order.
 priv fn choose_adaptive_samples_with<Rig: Painter, T: ui.engine.TextSystem>(
     scene: Scene<Rig>, spec: CanvasSpec, frame: u64, total_frames: u64, text: T, mut probe: AdaptiveProbe,
@@ -204,22 +319,20 @@ priv fn choose_adaptive_samples_with<Rig: Painter, T: ui.engine.TextSystem>(
     let l_cur = probe_motion(scene, spec, frame, text, mut probe)
     if l_cur.has_3d { return SubSamples(1u8) }
     let shot = ShotWindow.at(scene.cuts, frame_to_ns(frame, spec.fps))
-    let l_prev = if frame > 0 && frame_to_ns(frame - 1, spec.fps) >= shot.first_ns {
-        probe_motion(scene, spec, frame - 1, text, mut probe)
-    } else {
-        ProbeMotion {}
+    let l_prev = match adaptive_prev_frame(scene.cuts, scene.duration_ns, spec, shot, frame, total_frames) {
+        .Some(pf) => probe_motion(scene, spec, pf, text, mut probe)
+        .None => ProbeMotion {}
     }
-    let l_next = if frame + 1 < total_frames && frame_to_ns(frame + 1, spec.fps) <= shot.last_ns {
-        probe_motion(scene, spec, frame + 1, text, mut probe)
-    } else {
-        ProbeMotion {}
+    let l_next = match adaptive_next_frame(scene.cuts, scene.duration_ns, spec, shot, frame, total_frames) {
+        .Some(nf) => probe_motion(scene, spec, nf, text, mut probe)
+        .None => ProbeMotion {}
     }
     combine_adaptive_samples(l_prev, l_cur, l_next)
 }
 
 /// Adaptive sample count centered on an exact nanosecond timestamp `center_ns`.
 /// Delegates to `choose_adaptive_samples` on exact frame timestamps for bit-exact parity.
-pub fn choose_adaptive_samples<Rig: Painter, T: ui.engine.TextSystem>(
+priv fn choose_adaptive_samples<Rig: Painter, T: ui.engine.TextSystem>(
     scene: Scene<Rig>, spec: CanvasSpec, frame: u64, total_frames: u64, text: T, mut probe: AdaptiveProbe,
 ) -> SubSamples {
     provide { NoHostPlace } { choose_adaptive_samples_with(scene, spec, frame, total_frames, text, mut probe) }
@@ -241,26 +354,24 @@ priv fn choose_adaptive_samples_at_with<Rig: Painter, T: ui.engine.TextSystem>(
     if spec.shutter_deg == 0u16 {
         return SubSamples(1u8)
     }
-    let step = frame_step_ns(spec.fps)
-    let shot = ShotWindow.at(scene.cuts, center_ns)
     let l_cur = probe_motion_at_ns(scene, spec, frame, center_ns, text, mut probe)
     if l_cur.has_3d { return SubSamples(1u8) }
-    let l_prev = if center_ns >= step && center_ns - step >= shot.first_ns {
-        let t_prev = center_ns - step
-        probe_motion_at_ns(scene, spec, ns_to_frame(t_prev, spec.fps), t_prev, text, mut probe)
-    } else {
-        ProbeMotion {}
+    choose_adaptive_neighbors_at_with(scene, spec, center_ns, total_frames, l_cur, text, mut probe)
+}
+
+priv fn choose_adaptive_neighbors_at_with<Rig: Painter, T: ui.engine.TextSystem>(
+    scene: Scene<Rig>, spec: CanvasSpec, center_ns: u64, total_frames: u64,
+    l_cur: ProbeMotion, text: T, mut probe: AdaptiveProbe,
+) -> SubSamples needs { EvalPlace } {
+    let step = frame_step_ns(spec.fps)
+    let shot = ShotWindow.at(scene.cuts, center_ns)
+    let l_prev = match adaptive_prev_ns(scene.cuts, scene.duration_ns, spec, shot, center_ns, step) {
+        .Some(tp) => probe_motion_at_ns(scene, spec, ns_to_frame(tp, spec.fps), tp, text, mut probe)
+        .None => ProbeMotion {}
     }
-    let l_next = if step <= std.u64.MAX - center_ns {
-        let t_next = center_ns + step
-        let f_next = ns_to_frame(t_next, spec.fps)
-        if f_next < total_frames && t_next <= shot.last_ns {
-            probe_motion_at_ns(scene, spec, f_next, t_next, text, mut probe)
-        } else {
-            ProbeMotion {}
-        }
-    } else {
-        ProbeMotion {}
+    let l_next = match adaptive_next_ns(scene.cuts, scene.duration_ns, spec, shot, center_ns, step, total_frames) {
+        .Some(tn) => probe_motion_at_ns(scene, spec, ns_to_frame(tn, spec.fps), tn, text, mut probe)
+        .None => ProbeMotion {}
     }
     combine_adaptive_samples(l_prev, l_cur, l_next)
 }
@@ -271,10 +382,126 @@ priv fn choose_adaptive_samples_at<Rig: Painter, T: ui.engine.TextSystem>(
     provide { NoHostPlace } { choose_adaptive_samples_at_with(scene, spec, center_ns, total_frames, text, mut probe) }
 }
 
-priv fn choose_adaptive_samples_at_host<Rig: Painter>(
-    scene: Scene<Rig>, spec: CanvasSpec, center_ns: u64, total_frames: u64, win: ui.Window, mut probe: AdaptiveProbe,
-) -> SubSamples needs { ui.WindowHost } {
-    provide { LiveHostPlace(win) } { choose_adaptive_samples_at_with(scene, spec, center_ns, total_frames, ui.OutlineText {}, mut probe) }
+/// True when resolving `blur` on `spec` requires evaluating the frame with an `AdaptiveProbe`.
+priv fn blur_needs_probe(blur: BlurConfig, spec: CanvasSpec) -> bool {
+    match blur.mode {
+        ShutterMode.Auto => true
+        ShutterMode.Fixed { samples } => blur.yield_to_scene3d && samples > 1u8 && spec.shutter_deg > 0u16
+    }
+}
+
+/// True when `frame` at `center_ns` emits a `Scene3D` that already integrates motion in-path
+/// (`begin_shutter`, `moving_instance*`, or `rolling_sphere`). Probes with a 1-tap `output` so
+/// `Stage.shutter_s` stays live for films that gate `begin_shutter` on it, then restores `output`.
+priv fn frame_uses_scene3d_shutter_with<Rig: Painter, T: ui.engine.TextSystem>(
+    scene: Scene<Rig>, spec: CanvasSpec, frame: u64, center_ns: u64, text: T, mut probe: AdaptiveProbe,
+) -> bool needs { EvalPlace } {
+    let prev_out = probe.stage.output
+    probe.stage.output = CanvasSpec { shutter_samples: SubSamples(1u8), ..spec }
+    eval_scene_frame_single_with(
+        scene, frame, center_ns, text,
+        mut probe.stage, mut probe.slab, mut probe.scratch, mut probe.fb,
+    )
+    let in_path = probe.stage.scene3d.params.len() > 0 && probe.stage.scene3d.endpoint_motion
+    probe.stage.output = prev_out
+    in_path
+}
+
+priv fn resolve_frame_samples_with<Rig: Painter, T: ui.engine.TextSystem>(
+    scene: Scene<Rig>, spec: CanvasSpec, blur: BlurConfig, frame: u64, total_frames: u64,
+    text: T, mut probe: AdaptiveProbe,
+) -> SubSamples needs { EvalPlace } {
+    match blur.mode {
+        ShutterMode.Fixed { samples } => {
+            if blur.yield_to_scene3d && samples > 1u8 && spec.shutter_deg > 0u16
+                && frame_uses_scene3d_shutter_with(scene, spec, frame, frame_to_ns(frame, spec.fps), text, mut probe) {
+                SubSamples(1u8)
+            } else {
+                samples
+            }
+        }
+        ShutterMode.Auto => choose_adaptive_samples_with(scene, spec, frame, total_frames, text, mut probe)
+    }
+}
+
+priv fn resolve_frame_samples<Rig: Painter, T: ui.engine.TextSystem>(
+    scene: Scene<Rig>, spec: CanvasSpec, blur: BlurConfig, frame: u64, total_frames: u64,
+    text: T, mut probe: AdaptiveProbe,
+) -> SubSamples {
+    provide { NoHostPlace } { resolve_frame_samples_with(scene, spec, blur, frame, total_frames, text, mut probe) }
+}
+
+/// Resolves `blur` at `(frame, center_ns)`, returning `(samples, eval_ready)`.
+/// Under `ShutterMode.Auto` on a cache miss (without `auto_glide`), evaluates `center_ns` directly
+/// into `eval` with a 1-tap `output` so `Scene3D` frames (and static 2D frames) draw only once and
+/// preserve `eval.stage.scene3d.capture_view` and `Stage.shutter_s`.
+priv fn resolve_frame_samples_eval_with<Rig: Painter, T: ui.engine.TextSystem>(
+    scene: Scene<Rig>, spec: CanvasSpec, blur: BlurConfig, frame: u64, center_ns: u64,
+    total_frames: u64, text: T, mut eval: EvalHarness, mut probe: AdaptiveProbe,
+) -> (SubSamples, bool) needs { EvalPlace } {
+    if blur.mode is ShutterMode.Fixed { samples } {
+        if blur.yield_to_scene3d && samples > 1u8 && spec.shutter_deg > 0u16
+            && frame_uses_scene3d_shutter_with(scene, spec, frame, center_ns, text, mut probe) {
+            return (SubSamples(1u8), false)
+        }
+        return (samples, false)
+    }
+    if probe_shutter_span(scene.cuts, scene.duration_ns, spec, center_ns).is_none() {
+        return (SubSamples(1u8), false)
+    }
+    let aligned = center_ns == frame_to_ns(frame, spec.fps)
+    // auto_glide needs the 10-frame lookahead in eval_scene_frame_host_into.
+    if scene.auto_glide {
+        let n = if aligned {
+            choose_adaptive_samples_with(scene, spec, frame, total_frames, text, mut probe)
+        } else {
+            choose_adaptive_samples_at_with(scene, spec, center_ns, total_frames, text, mut probe)
+        }
+        return (n, false)
+    }
+    let slot = frame & 3u64
+    if aligned && probe.cache_valid[slot] && probe.cache_frame[slot] == frame {
+        return (choose_adaptive_samples_with(scene, spec, frame, total_frames, text, mut probe), false)
+    }
+    eval.stage.output = CanvasSpec { shutter_samples: SubSamples(1u8), ..spec }
+    eval_scene_frame_single_with(
+        scene, frame, center_ns, text,
+        mut eval.stage, mut eval.slab, mut eval.scratch, mut eval.fb,
+    )
+    if eval.stage.scene3d.params.len() > 0 {
+        if aligned {
+            probe.cache_valid[slot] = true
+            probe.cache_frame[slot] = frame
+            probe.cache_motion[slot] = ProbeMotion { has_3d: true }
+        }
+        return (SubSamples(1u8), true)
+    }
+    let l_cur = probe_motion_with_center(
+        scene, spec, frame, center_ns, text, eval, spec.shutter_samples == 1u8, mut probe,
+    )
+    if aligned {
+        probe.cache_valid[slot] = true
+        probe.cache_frame[slot] = frame
+        probe.cache_motion[slot] = l_cur
+    }
+    if l_cur.has_3d { return (SubSamples(1u8), true) }
+    let n = if aligned {
+        choose_adaptive_samples_with(scene, spec, frame, total_frames, text, mut probe)
+    } else {
+        choose_adaptive_neighbors_at_with(scene, spec, center_ns, total_frames, l_cur, text, mut probe)
+    }
+    (n, n <= 1u8)
+}
+
+priv fn resolve_frame_samples_eval_host<Rig: Painter>(
+    scene: Scene<Rig>, spec: CanvasSpec, blur: BlurConfig, frame: u64, center_ns: u64,
+    total_frames: u64, win: ui.Window, mut eval: EvalHarness, mut probe: AdaptiveProbe,
+) -> (SubSamples, bool) needs { ui.WindowHost } {
+    provide { LiveHostPlace(win) } {
+        resolve_frame_samples_eval_with(
+            scene, spec, blur, frame, center_ns, total_frames, ui.OutlineText {}, mut eval, mut probe,
+        )
+    }
 }
 
 // ── Unit tests ──────────────────────────────────────────────────────────────────────────────────

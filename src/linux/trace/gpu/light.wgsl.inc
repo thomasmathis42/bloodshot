@@ -11,7 +11,7 @@ fn skyCell(i:u32,dir:vec3f)->Light {
 fn escapeDirect(d:vec3f,pdf:f32)->vec3f {
     var sky=vec3f(0);
     if(cam.envP>0.) {
-        let u=fract(.5+(atan2(d.x,d.z)-cam.env.z)/tau);
+        let u=fract(.5+(cam.env.z-atan2(d.x,d.z))/tau);
         let v=acos(clamp(d.y,-1.,1.))/pi;
         let q=min(cam.skySize-1u,vec2u(vec2f(u,v)*vec2f(cam.skySize)));
         let light=skyCell(q.y*cam.skySize.x+q.x,d);
@@ -31,7 +31,7 @@ fn escape(d:vec3f,pdf:f32,back:u32)->vec3f {
     var sky=cam.sky.xyz+cam.dome.xyz*pow(saturate(d.y),cam.dome.w);
     if(back!=none) {sky=aux[back].xyz;}
     else if(cam.envP>0.) {
-        let u=fract(.5+(atan2(d.x,d.z)-cam.env.z)/tau);
+        let u=fract(.5+(cam.env.z-atan2(d.x,d.z))/tau);
         let v=acos(clamp(d.y,-1.,1.))/pi;
         let q=min(cam.skySize-1u,vec2u(vec2f(u,v)*vec2f(cam.skySize)));
         let light=skyCell(q.y*cam.skySize.x+q.x,d);
@@ -60,6 +60,11 @@ fn lampDiffScale(m:Object)->f32 {
 fn lampHiddenField(m:Object)->bool {
     let k=m.finish.w;
     return (k==5. && m.lamp.w==2.) || ((k==2. || k==7.) && m.lamp.w==0.);
+}
+fn lampIgnore(m:Object)->u32 {
+    let k=m.finish.w;
+    if(k==1. || k==2. || k==3. || k==7. || k==8.) {return u32(m.cone.w);}
+    return 0u;
 }
 fn panelPdf(id:u32,d:vec3f,dist:f32)->f32 {
     let m=objects[id];
@@ -119,7 +124,7 @@ fn propose(p:vec3f,a:f32,b:f32,u:f32,last:bool,pilot:bool)->Light {
             if(cell(mid).w<=a) {low=mid;} else {end=mid;}
         }
         let t=(a-cell(low).w)/max(1.e-20,cell(low+1u).w-cell(low).w);
-        let phi=tau*((f32(low%cam.skySize.x)+t)/f32(cam.skySize.x)-.5)+cam.env.z;
+        let phi=tau*(.5-(f32(low%cam.skySize.x)+t)/f32(cam.skySize.x))+cam.env.z;
         let k=pi/f32(cam.skySize.y);let y=f32(low/cam.skySize.x);
         let mu=mix(cos(k*y),cos(k*(y+1.)),b);
         let r=sqrt(saturate(1.-mu*mu));
@@ -192,16 +197,17 @@ fn propose(p:vec3f,a:f32,b:f32,u:f32,last:bool,pilot:bool)->Light {
     // Keep a partly closed projector selectable for neighbours.
     var power=emitted(id,q,-d);
     if(pilot && m.finish.w==5.) {power=mix(power,m.emit.xyz,.5);}
-    return Light(d,length0,power,panelPdf(id,d,length0)*point.w,lampHiddenField(m),none,0u,lampSpecScale(m));
+    return Light(d,length0,power,panelPdf(id,d,length0)*point.w,lampHiddenField(m),none,lampIgnore(m),lampSpecScale(m));
 }
-struct Candidate { p:vec3f, d:vec3f, flux:vec3f, distance:f32, star:u32, skip:u32, }
+struct Split { total:vec3f, diff:vec3f, }
+struct Candidate { p:vec3f, d:vec3f, flux:vec3f, diff:vec3f, distance:f32, star:u32, skip:u32, misW:f32, diffW:f32, }
 fn importance(flux:vec3f)->f32 {return (flux.x+flux.y+flux.z)*(1./3.);}
 fn evaluateCandidate(s:Surface,l:Closure,u:vec3f,last:bool,pilot:bool)->Candidate {
-    var p=offset(s.point,s.geometric);
+    var p=surfOffset(s,s.geometric);
     if(hasFiber && l.fiber) {p=s.point;}
     var light=propose(p,u.x,u.y,u.z,last,pilot);
     if(l.through>0. && dot(light.d,s.axes[2])<0.) {
-        p=offset(s.point,-s.geometric);
+        p=surfOffset(s,-s.geometric);
         light=propose(p,u.x,u.y,u.z,last,pilot);
     }
     if(light.pdf<=0. || peak(light.power)<=0.) {return Candidate();}
@@ -212,28 +218,49 @@ fn evaluateCandidate(s:Surface,l:Closure,u:vec3f,last:bool,pilot:bool)->Candidat
     if(hasGrid && cam.cells!=0u) {probeW=probeWeight(s.point,s.axes[2]);}
     if(probeW>0. && u.z<cam.envP) {e.matte*=1.-probeW;}
     let w=select(balance(light.pdf,e.pdf),1.,last || light.delta);
+    var dw=w;
     var flux=light.power*((w/light.pdf)*(e.matte+e.spec));
+    var diff=light.power*((w/light.pdf)*e.matte);
     if(probeW>0. && u.z>=cam.envP && !last && !light.delta) {
-        flux=light.power*((mix(w,1.,probeW)*e.matte+w*e.spec)/light.pdf);
+        dw=mix(w,1.,probeW);
+        diff=light.power*((dw/light.pdf)*e.matte);
+        flux=light.power*((dw*e.matte+w*e.spec)/light.pdf);
     }
-    return Candidate(p,light.d,flux,light.length,light.star,light.skip);
+    return Candidate(p,light.d,flux,diff,light.length,light.star,light.skip,w,dw);
 }
 fn candidate(s:Surface,l:Closure,u:vec3f,last:bool)->Candidate {
     return evaluateCandidate(s,l,u,last,false);
 }
-fn connect(pick:Candidate,scale:f32,time:f32,key:u32,s:Surface,l:Closure)->vec3f {
-    if(peak(pick.flux)<=0.) {return vec3f(0);}
+fn connect(pick:Candidate,scale:f32,time:f32,key:u32,s:Surface,l:Closure)->Split {
+    if(peak(pick.flux)<=0.) {return Split();}
     let ray=Ray(pick.p,pick.d);
     var start=0.;
     if(hasFiber && l.fiber) {start=fiberExit(s,l.id,ray,time,pick.distance,2u);}
-    var vis=vec3f(1);
+    let hit=visibilitySkipped(ray,pick.distance,time,start,pick.skip,select(none,pick.star,hasStar));
+    var vis=hit.tau;
+    let skipped=hit.skipped;
+    if(peak(vis)<=0.) {return Split();}
     if(hasStar && pick.star!=none) {
-        let h=traverse(ray,time,nearestShadow,start,far);
-        if(h.id!=pick.star) {return vec3f(0);}
-        vis*=coronaT(objects[pick.star],ray,h.t,key+4u);
-    } else {vis=visibilityFrom(ray,pick.distance,time,start,pick.skip);}
-    if(peak(vis)<=0.) {return vec3f(0);}
+        vis*=coronaT(objects[pick.star],ray,hit.t,key+4u);
+        if(peak(vis)<=0.) {return Split();}
+    }
+    var flux=pick.flux;
+    var diff=pick.diff;
+    // A BSDF continuation ray stops on an ignored shadow_group occluder, so NEE owns the full weight.
+    if(skipped) {
+        if(pick.diffW==pick.misW) {
+            if(pick.misW>1.e-12 && pick.misW<1.) {
+                flux/=pick.misW;
+                diff/=pick.misW;
+            }
+        } else {
+            var spec=flux-diff;
+            if(pick.diffW>1.e-12 && pick.diffW<1.) {diff/=pick.diffW;}
+            if(pick.misW>1.e-12 && pick.misW<1.) {spec/=pick.misW;}
+            flux=diff+spec;
+        }
+    }
     vis*=attenuation(pick.p,pick.d,pick.distance,key);
     if(hasFire) {vis*=soot(ray,pick.distance,time,random01(key+47u));}
-    return vis*pick.flux*scale;
+    return Split(vis*flux*scale,vis*diff*scale);
 }

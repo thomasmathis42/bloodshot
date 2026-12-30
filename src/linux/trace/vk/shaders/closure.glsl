@@ -1,0 +1,393 @@
+// Anisotropic GGX VNDF, EON and Oren-Nayar diffuse, thin-film Airy reflectance,
+// and clearcoat layering. Ported from src/linux/trace/gpu/{closure,coat}.wgsl.inc
+// with exact energy and PDF parity. Included by path.comp (GLSL 460).
+
+struct Closure {
+    vec3 f0;
+    vec3 f0Diel;
+    vec3 kd;
+    vec3 remaining;
+    vec3 boost;
+    vec3 view;
+    vec2 alpha;
+    float ps;
+    float pc;
+    float coat;
+    float gloss;
+    float through;
+    float tail;
+    float tailDiel;
+    float diffuseRough;
+    float kind;
+    uint id;
+    mat3 coatAxes;
+    vec3 coatView;
+    vec3 coatBoost;
+    vec3 coatReturn;
+};
+
+struct Response {
+    vec3 matte;
+    vec3 spec;
+    float pdf;
+};
+
+float smith(vec3 v, vec2 a) {
+    return 2.0 * v.z / max(1e-7, v.z + length(vec3(v.xy * a, v.z)));
+}
+
+vec3 normalSample(vec3 view, vec2 a, vec2 xy) {
+    vec3 v = unit(vec3(view.xy * a, view.z));
+    vec3 t = v.z < 0.99999 ? unit(vec3(-v.y, v.x, 0.0)) : vec3(1.0, 0.0, 0.0);
+    vec2 p = vec2(xy.x, mix(sqrt(saturate(1.0 - xy.x * xy.x)), xy.y, 0.5 * (1.0 + v.z)));
+    vec3 h = t * p.x + cross(v, t) * p.y + v * sqrt(saturate(1.0 - dot(p, p)));
+    return unit(vec3(h.xy * a, max(0.0, h.z)));
+}
+
+float density(vec3 v, vec3 h, vec2 a) {
+    vec3 u = vec3(h.xy / a, h.z);
+    float hPdf = 1.0 / (pi * a.x * a.y * sq(dot(u, u)));
+    return hPdf * smith(v, a) / (4.0 * max(1e-6, v.z));
+}
+
+// Directional white-furnace LUT (28 x 28 per slice, 10 stretch x 5 heading).
+vec2 energyGrid(uint k, uint cell, vec2 d) {
+    uint p = k * 784u + cell;
+    vec2 a = mix(tables.energy[p], tables.energy[p + 1u], d.x);
+    vec2 b = mix(tables.energy[p + 28u], tables.energy[p + 29u], d.x);
+    return mix(a, b, d.y);
+}
+
+vec2 energy(vec3 v, float rough, float aniso) {
+    vec2 xy = vec2(sqrt(saturate(v.z)), saturate(rough)) * 27.0;
+    uvec2 idx = uvec2(min(vec2(26.0), xy));
+    vec2 d = xy - vec2(idx);
+    uint cell = idx.x + 28u * idx.y;
+    if (aniso == 0.0) {
+        return energyGrid(0u, cell, d);
+    }
+    float aspect = sqrt(1.0 - 0.92 * abs(aniso));
+    float s = saturate((1.0 - aspect) / (1.0 - sqrt(0.08))) * 9.0;
+    float heading = aniso < 0.0 ? v.y : v.x;
+    float t = saturate(sq(heading) / max(1e-7, dot(v.xy, v.xy))) * 4.0;
+    uint i = min(uint(s), 8u);
+    uint j = min(uint(t), 3u);
+    uint k = i * 5u + j;
+    float ft = t - float(j);
+    vec2 a = mix(energyGrid(k, cell, d), energyGrid(k + 1u, cell, d), ft);
+    vec2 b = mix(energyGrid(k + 5u, cell, d), energyGrid(k + 6u, cell, d), ft);
+    return mix(a, b, s - float(i));
+}
+
+// Two-interface Airy film in RGB. Roughness and aperture-scale thickness
+// variation damp the fringes towards the incoherent multiple return.
+float transmitted(float mu, float n) {
+    return sqrt(max(1e-8, 1.0 - (1.0 - mu * mu) / sq(n)));
+}
+
+vec3 airy(float a, float b, vec3 cphase, vec3 weight) {
+    float a2 = sq(a);
+    float b2 = sq(b);
+    float ab2 = a2 * b2;
+    float mean = a2 + sq(1.0 - a2) * b2 / max(1e-8, 1.0 - ab2);
+    vec3 z = (2.0 * a * b) * cphase;
+    return saturate(mix(vec3(mean), (a2 + b2 + z) / max(vec3(1e-8), 1.0 + ab2 + z), weight));
+}
+
+vec3 reflectance(uint id, float cosine) {
+    vec4 fin = objects[id].finish;
+    float mediumW = objects[id].medium.w;
+    bool useCoatIor = (hasCoat && fin.w == 0.0 && fin.x > 0.0) || mediumW <= 1.0;
+    float nc = useCoatIor ? objects[id].coat.w : mediumW;
+    vec4 film = objects[id].film;
+    float c0 = max(1e-5, saturate(cosine));
+    float c2 = transmitted(c0, nc);
+    if (film.x == 0.0) {
+        return vec3(dielectric(c0, 1.0 / nc, c2));
+    }
+    float nf = film.y;
+    float c1 = transmitted(c0, nf);
+    float as0 = (c0 - nf * c1) / (c0 + nf * c1);
+    float bs = (nf * c1 - nc * c2) / (nf * c1 + nc * c2);
+    float ap = (nf * c0 - c1) / (nf * c0 + c1);
+    float bp = (nc * c1 - nf * c2) / (nc * c1 + nf * c2);
+    vec3 wave = (tau * nf * c1) / vec3(610.0, 550.0, 460.0);
+    float variance = sq(film.z) + sq(film.x) * (0.0016 + sq(sq(objects[id].optic.y) * (1.0 - c1)));
+    vec3 cphase = cos(2.0 * wave * film.x);
+    vec3 vis = exp(-2.0 * wave * wave * variance);
+    return 0.5 * (airy(as0, bs, cphase, vis) + airy(ap, bp, cphase, vis));
+}
+
+vec3 coatPath(uint id, float mu) {
+    vec4 coat = objects[id].coat;
+    if (coat.xyz == vec3(1.0)) {
+        return vec3(1.0);
+    }
+    return pow(max(coat.xyz, vec3(0.0)), vec3(0.5 / transmitted(mu, coat.w)));
+}
+
+vec3 internalReturn(uint id, float mu, vec3 albedo, vec3 fraction) {
+    vec4 coat = objects[id].coat;
+    float n = coat.w;
+    float hemi = max(0.0, log((10893.0 * n - 1438.2) / (-774.4 * n * n + 10212.0 * n + 1.0)));
+    float kr = 1.0 - (1.0 - hemi) / (n * n);
+    float ks = dielectric(mu, 1.0 / n, transmitted(mu, n));
+    vec3 k = kr + (ks - kr) * fraction;
+    return (1.0 - k) / max(vec3(1e-6), 1.0 - k * albedo * coat.xyz * coat.xyz);
+}
+
+vec3 coatFinish(inout Closure l, float alpha, float coatRough, vec3 albedo) {
+    uint id = l.id;
+    l.gloss = max(0.0004, sq(coatRough));
+    vec2 e = energy(l.coatView, coatRough, 0.0);
+    vec3 fc = reflectance(id, 1.0);
+    l.coatBoost = 1.0 + fc * ((1.0 - e.x) / max(0.0001, e.x));
+    vec3 refl = saturate(l.coatBoost * (fc * e.x + (1.0 - fc) * e.y));
+    vec3 base = saturate(albedo + l.remaining * l.kd);
+    vec3 fraction = saturate(albedo / max(base, vec3(1e-6))) * (1.0 - alpha);
+    float z = l.coatView.z;
+    l.coatReturn = (1.0 - refl) * internalReturn(id, z, base, fraction) * coatPath(id, z);
+    return refl;
+}
+
+Closure finish(uint id, Surface s, vec3 view) {
+    Closure l;
+    l.f0 = vec3(0.0);
+    l.f0Diel = vec3(0.0);
+    l.kd = s.base * s.ao;
+    l.remaining = vec3(1.0);
+    l.boost = vec3(1.0);
+    l.view = view * s.axes;
+    l.view.z = max(1e-5, l.view.z);
+    l.alpha = vec2(0.0004);
+    l.ps = 0.0;
+    l.pc = 0.0;
+    l.coat = 0.0;
+    l.gloss = 0.0;
+    l.through = 0.0;
+    l.tail = 0.0;
+    l.tailDiel = 0.0;
+    l.diffuseRough = 0.0;
+    l.id = id;
+    l.coatAxes = mat3(1.0);
+    l.coatView = vec3(0.0, 0.0, 1.0);
+    l.coatBoost = vec3(1.0);
+    l.coatReturn = vec3(1.0);
+
+    vec4 fin = objects[id].finish;
+    bool inst = fin.w == 0.0;
+    l.kind = fin.w;
+    float sw = 1.0;
+    if (inst) {
+        vec4 surf = objects[id].surface;
+        l.diffuseRough = saturate(surf.y);
+        sw = max(0.0, surf.z);
+    }
+    if (l.kind < 0.0) {
+        float aniso = objects[id].optic.x;
+        float a = sqrt(1.0 - 0.92 * abs(aniso));
+        vec2 axis = max(vec2(0.0004), sq(s.rough) * vec2(1.0 / a, a));
+        l.alpha = aniso < 0.0 ? axis.yx : axis;
+        return l;
+    }
+    l.through = inst ? max(0.0, objects[id].lamp.z) : 0.0;
+    if (hasGloss) {
+        float n = objects[id].film.w;
+        float f0 = sq((1.0 - n) / (1.0 + n));
+        float alpha = sq(s.rough);
+        float rough = s.rough;
+        float coatRough = s.coatRough;
+        if (hasCoat && inst && fin.x > 0.0) {
+            l.coat = fin.x;
+            l.coatAxes = s.coatAxes;
+            l.coatView = view * s.coatAxes;
+            l.coatView.z = max(1e-5, l.coatView.z);
+            if (l.through > 0.0 && s.footprint > 0.0) {
+                float fp = saturate(s.footprint * 18.0);
+                coatRough = sqrt(saturate(coatRough * coatRough + fp * fp * 0.14));
+            }
+            float q = n / objects[id].coat.w;
+            f0 = mix(f0, sq((1.0 - q) / (1.0 + q)), l.coat);
+            alpha = sqrt(min(1.0, sq(alpha) + 2.0 * l.coat * sq(sq(coatRough))));
+            rough = sqrt(alpha);
+        }
+        vec3 st = inst ? saturate(objects[id].spec_tint.xyz) : vec3(1.0);
+        float diel = min(1.0, f0 * sw);
+        vec3 dielF0 = min(vec3(1.0), diel * st);
+        l.tailDiel = min(1.0, sw * saturate(25.0 * f0));
+        l.f0Diel = dielF0;
+        l.tail = mix(l.tailDiel, 1.0, s.metal);
+        l.f0 = mix(dielF0, s.base, s.metal);
+        l.kd *= 1.0 - s.metal;
+        if (peak(l.f0) > 0.0 || l.tail > 0.0 || l.coat > 0.0) {
+            float aniso = objects[id].optic.x;
+            float a = sqrt(1.0 - 0.92 * abs(aniso));
+            vec2 axis = max(vec2(0.0004), alpha * vec2(1.0 / a, a));
+            l.alpha = aniso < 0.0 ? axis.yx : axis;
+            vec2 e = energy(l.view, rough, aniso);
+            float comp = (1.0 - e.x) / max(0.0001, e.x);
+            l.boost = 1.0 + l.f0 * comp;
+            vec3 albedo = l.boost * (l.f0 * e.x + (1.0 - l.f0) * (l.tail * e.y));
+            // Only the dielectric share sits above the (1 - metallic) diffuse substrate.
+            vec3 dielBoost = 1.0 + l.f0Diel * comp;
+            vec3 dielAlbedo = dielBoost * (l.f0Diel * e.x + (1.0 - l.f0Diel) * (l.tailDiel * e.y));
+            l.remaining = saturate(1.0 - dielAlbedo);
+            if (s.metal > 0.0 && s.metal < 1.0) {
+                l.remaining = min(l.remaining, saturate((1.0 - albedo) / (1.0 - s.metal)));
+            }
+            vec3 coatR = vec3(0.0);
+            vec3 trans = vec3(1.0);
+            if (hasCoat && l.coat > 0.0) {
+                vec3 refl = coatFinish(l, alpha, coatRough, albedo);
+                coatR = l.coat * refl;
+                trans = mix(vec3(1.0), l.coatReturn, l.coat);
+            }
+            float wc = peak(coatR);
+            float ws = peak(trans * albedo);
+            float wd = peak(trans * l.remaining * l.kd);
+            float wt = wc + ws + wd;
+            if (wt > 1e-6) {
+                if (hasCoat && l.coat > 0.0) {
+                    l.pc = clamp(wc / wt, l.coat * mix(0.25, 0.05, coatRough), 0.95);
+                }
+                if (ws > 1e-6) {
+                    float share = wd <= 1e-6
+                        ? 1.0
+                        : clamp(ws / max(ws + wd, 1e-6), mix(0.25, 0.05, rough), 0.98);
+                    l.ps = (1.0 - l.pc) * share;
+                }
+            }
+        }
+    }
+    return l;
+}
+
+// OpenPBR 1.0 / Portsmouth et al. 2024 EON rough diffuse (BRDF * nl).
+// Singularity-free Fujii G(mu) and analytic cancellation of (1 - E_f)/(1 - E_avg).
+float eonG(float mu) {
+    float m = saturate(mu);
+    float s = sqrt(max(0.0, 1.0 - m * m));
+    float t1 = s * (acos(m) - m * s);
+    float t2 = (2.0 / 3.0) * s * (m * (1.0 + s + s * s) / (1.0 + s) - 1.0);
+    return (t1 + t2) / pi;
+}
+
+vec3 eonDiffuse(vec3 rho, float rough, vec3 wi, vec3 v, float nl, float nv) {
+    if (rough <= 0.0) {
+        return rho * (nl / pi);
+    }
+    float r = saturate(rough);
+    float c1 = 0.5 - 2.0 / (3.0 * pi);
+    float c2 = 2.0 / 3.0 - 28.0 / (15.0 * pi);
+    float af = 1.0 / (1.0 + c1 * r);
+    float s = wi.x * v.x + wi.y * v.y;
+    float t = s > 0.0 ? max(1e-6, max(nl, nv)) : 1.0;
+    vec3 fSs = (rho / pi) * (af * max(0.0, 1.0 + r * s / t));
+    float eAvg = af * (1.0 + c2 * r);
+    float dv = max(0.0, c1 - eonG(nv));
+    float dl = max(0.0, c1 - eonG(nl));
+    vec3 rhoMs = (rho * rho) * eAvg / max(vec3(1e-7), 1.0 - rho * (1.0 - eAvg));
+    vec3 fMs = (rhoMs / pi) * (af * r * dv * dl / (c1 - c2));
+    return (fSs + fMs) * nl;
+}
+
+// Classic Oren-Nayar diffuse for negative draw kinds (terrain, bounce cards).
+// Hapke regolith (kind == -2) is excluded and gated out by the host.
+vec3 orenNayar(Closure l, vec3 wi) {
+    float nv = l.view.z;
+    float nl = wi.z;
+    float cosine = clamp(dot(wi, l.view), -1.0, 1.0);
+    float r = l.alpha.x;
+    float a = 1.0 - 0.5 * r / (r + 0.33);
+    float b = 0.45 * r / (r + 0.09);
+    float rough = a + b * max(0.0, cosine - nv * nl) / max(nl, nv);
+    return l.kd * (nl / pi) * rough;
+}
+
+Response evaluate(Closure l, vec3 d, mat3 axes) {
+    vec3 wi = d * axes;
+    bool hasC = hasCoat && l.coat > 0.0;
+    vec3 dcDir = hasC ? d * l.coatAxes : wi;
+    Response e = Response(vec3(0.0), vec3(0.0), 0.0);
+    if (wi.z <= 0.0 && l.through == 0.0 && !(hasC && dcDir.z > 0.0)) {
+        return e;
+    }
+    vec3 coat = vec3(1.0);
+    if (hasC) {
+        coat = mix(coat, l.coatReturn * coatPath(l.id, max(1e-5, abs(dcDir.z))), l.coat);
+    }
+    float pd = max(0.0, 1.0 - l.ps - l.pc);
+    if (wi.z > 0.0 || l.through > 0.0) {
+        float diffuse = (wi.z >= 0.0 ? 1.0 - l.through : l.through) * abs(wi.z) / pi;
+        e.pdf = diffuse * pd;
+        if (l.kind < 0.0) {
+            e.matte = orenNayar(l, wi);
+            return e;
+        }
+        if (hasGloss && wi.z > 0.0 && l.ps > 0.0) {
+            vec3 h = unit(l.view + wi);
+            float pdf = density(l.view, h, l.alpha);
+            float cosI = 1.0 - saturate(dot(l.view, h));
+            float p5 = sq(sq(cosI)) * cosI;
+            vec3 f = mix(l.f0, vec3(1.0), l.tail * p5);
+            vec3 fd = mix(l.f0Diel, vec3(1.0), l.tailDiel * p5);
+            vec3 diffScale = min(vec3(1.0) - fd, l.remaining);
+            e.pdf += l.ps * pdf;
+            if (l.diffuseRough > 0.0) {
+                e.matte = eonDiffuse(l.kd, l.diffuseRough, wi, l.view, wi.z, l.view.z)
+                    * diffScale * (1.0 - l.through) * coat;
+            } else {
+                e.matte = l.kd * diffScale * diffuse * coat;
+            }
+            e.spec = pdf * f * smith(wi, l.alpha) * l.boost * coat;
+            if (l.kind == 0.0 && objects[l.id].cone.w == 8.0) {
+                // Convex Charlie NDF / Neubelt visibility blend under the coat (knit).
+                float power = 2.0 / (1.0 + sqrt(l.alpha.x * l.alpha.y));
+                float pile = (2.0 + power) * pow(saturate(1.0 - h.z * h.z), 0.5 * power) / tau;
+                float w = 0.187 * saturate(objects[l.id].finish.y) * (1.0 - objects[l.id].emit.w);
+                float nv = l.view.z;
+                e.matte *= 1.0 - w;
+                e.spec = mix(e.spec, coat * (pile * wi.z / (4.0 * (wi.z + nv - wi.z * nv))), w);
+            }
+        } else {
+            if (wi.z > 0.0 && l.diffuseRough > 0.0) {
+                e.matte = eonDiffuse(l.kd, l.diffuseRough, wi, l.view, wi.z, l.view.z)
+                    * l.remaining * (1.0 - l.through);
+            } else {
+                vec3 kd = l.kd * l.remaining;
+                if (wi.z < 0.0 && l.through > 0.0) {
+                    kd *= pow(saturate(l.kd / max(peak(l.kd), 1e-4)), vec3(0.42));
+                }
+                e.matte = kd * diffuse;
+            }
+            if (hasC) {
+                e.matte *= coat;
+            }
+        }
+    }
+    if (hasGloss && hasC && (l.ps > 0.0 || l.pc > 0.0) && dcDir.z > 0.0) {
+        vec3 vc = l.coatView;
+        vec3 hc = unit(vc + dcDir);
+        vec2 axis = vec2(l.gloss);
+        float dc = density(vc, hc, axis);
+        e.spec += dc * l.coat * reflectance(l.id, saturate(dot(vc, hc)))
+            * smith(dcDir, axis) * l.coatBoost;
+        e.pdf += l.pc * dc;
+    }
+    return e;
+}
+
+vec3 scatter(Closure l, Net n, uint key, float z, mat3 axes) {
+    float b = draw(n, key + 9u);
+    float a = draw(n, key + 8u);
+    vec2 xy = disk(a, b);
+    if (hasGloss && z < l.ps + l.pc) {
+        bool useCoat = hasCoat && l.coat > 0.0 && z < l.pc;
+        mat3 frame = useCoat ? l.coatAxes : axes;
+        vec3 v = useCoat ? l.coatView : l.view;
+        vec2 ax = useCoat ? vec2(l.gloss) : l.alpha;
+        return frame * reflect(-v, normalSample(v, ax, xy));
+    }
+    float side = z < 1.0 - l.through * max(0.0, 1.0 - l.ps - l.pc) ? 1.0 : -1.0;
+    return axes * vec3(xy, side * sqrt(max(0.0, 1.0 - b)));
+}

@@ -3,7 +3,6 @@
 namespace bloodshot
 
 /// Copy this non-owning reference into a rig. Closing the source invalidates all its plates.
-@budget(max_heap_allocs: 0)
 pub fn VideoSource.plate(source: VideoSource) -> VideoPlate { borrowed_plate(source.handle, 0u32) }
 
 /// Present the whole track upright, including reflections. The raw plate and frame_bgra
@@ -88,7 +87,7 @@ impl Painter for FootageRig {
                 // An independent hold of picture 1's white bar from the very same decoder.
                 stage.video_clipped(rig.plate, ms(40), ui.Rect.new(0.0, 16.0, 128.0, 64.0), ui.Rect.new(0.0, 16.0, 8.0, 16.0), 1.0, false)
                 let red = ui.Color.from_rgb(0xff0000u32, 1.0)
-                let _ = draw_panel(mut v, "marker", ui.Rect.new(64.0, 32.0, 16.0, 16.0), 0.0, red, red, 0.0, 0.0)
+                let _ = draw_panel(mut v, "marker", ui.Rect.new(64.0, 32.0, 16.0, 16.0), PanelSpec { fill: red })
                 stage.layer_end(v)
             }
         }

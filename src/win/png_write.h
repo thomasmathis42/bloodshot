@@ -2,7 +2,9 @@
 // Avoids a zlib dependency when saving resolved stills; static helpers only.
 #pragma once
 #ifdef _WIN32
+#include "../gpu/color_transfer_abi.h"
 #include "media_shared.h"
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -40,15 +42,44 @@ static bool win_chunk(FILE *f, const char *type, const uint8_t *data,
   return win_be32(f, n) && win_put(f, type, 4) && win_put(f, data, n) &&
          win_be32(f, crc);
 }
+// The resolved BGRA8UnormSrgb canvas stores sRGB(linear * alpha). Undo the
+// transfer before dividing by alpha, clamp to [0, 1], and re-encode straight
+// sRGB (matching src/mac/avwriter_mac.m and src/host/capture/capture_png.blood).
+static uint8_t win_unpremul_u8(uint8_t c, uint8_t a) {
+  if (a == 255u)
+    return c;
+  if (a == 0u || c == 0u)
+    return 0u;
+  const double s = (double)c / 255.0;
+  const double premul =
+      s <= BS_SRGB_SIG_KNEE
+          ? s / BS_SRGB_SLOPE
+          : pow((s + BS_SRGB_OFFSET) / BS_SRGB_SCALE, BS_SRGB_GAMMA);
+  const double lin = premul / ((double)a / 255.0);
+  if (lin >= 1.0)
+    return 255u;
+  if (!(lin > 0.0))
+    return 0u;
+  const double e =
+      lin <= BS_SRGB_LIN_KNEE
+          ? lin * BS_SRGB_SLOPE
+          : BS_SRGB_SCALE * pow(lin, 1.0 / BS_SRGB_GAMMA) - BS_SRGB_OFFSET;
+  if (e >= 1.0)
+    return 255u;
+  if (!(e > 0.0))
+    return 0u;
+  return (uint8_t)(e * 255.0 + 0.5);
+}
 // A straight-alpha 8-bit RGBA PNG with stored (uncompressed) deflate blocks, so
 // saving a still needs no zlib header on Windows (matching windows-c-syntax).
-// Rows come from the resolved texture.
-static bool win_png(const char *path, const uint8_t *bgra, uint32_t w,
-                    uint32_t h) {
+// When is_bgra is true, rows are premultiplied BGRA8UnormSrgb; otherwise rows
+// are already straight-alpha sRGB RGBA8. Zero-alpha RGB is always cleared.
+static bool win_png_pixels(const char *path, const uint8_t *px, uint32_t w,
+                           uint32_t h, bool is_bgra) {
   // PNG limits both IHDR dimensions and single-chunk lengths to 2^31 - 1.
   // Validate all sizes before opening the file so bad inputs never truncate it.
   const uint32_t png_max = 0x7FFFFFFFu;
-  if (!path || !bgra || !w || !h || w > png_max || h > png_max)
+  if (!path || !px || !w || !h || w > png_max || h > png_max)
     return false;
   if ((size_t)w > (SIZE_MAX - 1u) / 4u)
     return false;
@@ -103,14 +134,29 @@ static bool win_png(const char *path, const uint8_t *bgra, uint32_t w,
     for (uint32_t filled = 0; filled < take;) {
       if (at == 0) {
         row[0] = 0;
-        const uint8_t *src_row = bgra + (size_t)y * row_bytes;
+        const uint8_t *src_row = px + (size_t)y * row_bytes;
         for (uint32_t x = 0; x < w; x++) {
           size_t off = (size_t)x * 4u;
           const uint8_t *p = src_row + off;
-          row[1u + off] = p[2];
-          row[2u + off] = p[1];
-          row[3u + off] = p[0];
-          row[4u + off] = p[3];
+          uint8_t a = p[3];
+          if (a == 0u) {
+            row[1u + off] = 0u;
+            row[2u + off] = 0u;
+            row[3u + off] = 0u;
+          } else if (!is_bgra) {
+            row[1u + off] = p[0];
+            row[2u + off] = p[1];
+            row[3u + off] = p[2];
+          } else if (a == 255u) {
+            row[1u + off] = p[2];
+            row[2u + off] = p[1];
+            row[3u + off] = p[0];
+          } else {
+            row[1u + off] = win_unpremul_u8(p[2], a);
+            row[2u + off] = win_unpremul_u8(p[1], a);
+            row[3u + off] = win_unpremul_u8(p[0], a);
+          }
+          row[4u + off] = a;
         }
       }
       size_t rem = row_size - at;
@@ -148,5 +194,9 @@ static bool win_png(const char *path, const uint8_t *bgra, uint32_t w,
   if (!ok)
     DeleteFileW(wpath);
   return ok;
+}
+static inline bool win_png(const char *path, const uint8_t *bgra, uint32_t w,
+                           uint32_t h) {
+  return win_png_pixels(path, bgra, w, h, true);
 }
 #endif

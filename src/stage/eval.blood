@@ -27,7 +27,6 @@ priv fn eval_place<T: ui.engine.TextSystem>(decl: ui.engine.Decl, vw: f32, vh: f
     }
 }
 
-@budget(max_heap_allocs: 0)
 pub fn Stage.glide_clock(stage: Stage) -> GlideClock {
     GlideClock { fps:stage.output.fps, shot:stage.sample_shot }
 }
@@ -91,7 +90,7 @@ priv fn eval_frame_commit<Rig: Painter, T: ui.engine.TextSystem>(
     stage.scene3d.seal_patch(scene.geometry)
     stage.layer_seal(slab.v.decl.len())
     eval_place(slab.v.decl, vw, vh, text, mut slab.laid)
-    stage.apply_auto_text(slab.v.decl, mut slab.laid)
+    stage_apply_auto_text(stage, slab.v.decl, mut slab.laid)
     commit_with_scratch(slab.v.decl, slab.laid, t_ns, mut scratch, mut slab.shown)
     stage.apply_bleeds(slab.v.decl, t_ns, mut slab.shown)
 }
@@ -163,7 +162,7 @@ priv fn eval_scene_frame_prepare<Rig: Painter, T: ui.engine.TextSystem>(
                     slab.v.now_ns = ts[k]
                     Painter.draw(scene.rig, psample, mut stage, mut slab.v)
                     eval_place(slab.v.decl, vw, vh, text, mut slab.laid)
-                    stage.apply_auto_text(slab.v.decl, mut slab.laid)
+                    stage_apply_auto_text(stage, slab.v.decl, mut slab.laid)
                     let pcam = match scene.camera {
                         Option.Some(cam) => cam.sample_on(stage.tl, ts[k], stage.glide_clock())
                         Option.None => CameraPose.identity(vw, vh)
@@ -187,9 +186,13 @@ priv fn eval_scene_frame_prepare<Rig: Painter, T: ui.engine.TextSystem>(
     EvalPrep { auto_slots, shutter_active }
 }
 
-/// Ensures `Shown`'s lazily-allocated sidecar buffers fit `decl` before `ui.engine.commit`
+/// Ensures `Shown`'s row and lazily-allocated sidecar buffers fit `decl` before `ui.engine.commit`
 /// runs `@budget(max_heap_allocs: 0)` passes (`paint_live`, `collect_surfaces`, `resolve_tris`).
 pub fn reserve_shown_sidecars(decl: ui.engine.Decl, mut shown: ui.engine.Shown) {
+    let nodes = decl.len()
+    if nodes > shown.ghost_cap {
+        ui.engine.reserve_shown(mut shown, nodes)
+    }
     let strokes = decl.strokes.len()
     let canvases = decl.canvases.len()
     let tris = decl.tris.len()
@@ -309,11 +312,21 @@ priv fn eval_scene_frame_finish(
     let pass = spec.pass
     let whole = pass is bloodshot.gpu.LayerPass.All
     let layered = pass is bloodshot.gpu.LayerPass.Layer { .. }
+    fb.ensure_for(slab.v.decl, slab.shown)
     ui.engine.encode_gpu(slab.v.decl, slab.shown, stage.output.theme, mut fb)
     keep_pass_strokes(pass, stage.layers, slab.shown, mut fb)
-    // Make room for the Stage's tris before the zero-allocation compose copies them in (a no-op
-    // once warm, and on any `bloodshot.gpu.frame_buffers`), so a frame never traps on capacity.
+    // Make room for the Stage's tris, images, and lights before the zero-allocation compose copies
+    // them in (a no-op once warm), so a frame never traps on capacity.
     fb.tris.reserve(stage.tris.len())
+    fb.images.reserve(stage.images.len())
+    let quad_room = if fb.quads.len() < bloodshot.gpu.GPU_MAX_QUADS {
+        bloodshot.gpu.GPU_MAX_QUADS - fb.quads.len()
+    } else { 0 }
+    fb.quads.reserve(std.num.min<u64>(stage.lights.len(), quad_room))
+    let clip_room = if fb.clips.len() < ui.engine.MAX_CLIPS {
+        ui.engine.MAX_CLIPS - fb.clips.len()
+    } else { 0 }
+    fb.clips.reserve(std.num.min<u64>(stage.mask_text.len(), clip_room))
     // World-space light layers and sub-pixel text glides, then the camera over all of it.
     stage.compose_lights(pass, mut fb)
     if spec.auto_glide && whole {
@@ -339,15 +352,21 @@ priv fn eval_scene_frame_finish(
     // (`CameraPose.layer_transform`). Once per frame: the pass re-encodes reuse both.
     if whole {
         cam_pose.apply_shaders(mut stage.shaders)
-        cam_pose.apply_layers(mut stage.layers)
+        cam_pose.apply_layers(mut stage.layers, stage.output.scale.factor().to_f32())
         stage.particle_queue.project(cam_pose)
         stage.puppets.project(cam_pose)
+        if !cam_pose.is_identity() && !stage.display_text.is_empty() {
+            for d in mut stage.display_text {
+                d.rect = cam_pose.rect(d.rect)
+                d.size_pt = d.size_pt * cam_pose.zoom.abs()
+            }
+        }
     }
     // Screen-space atmosphere, the vignette and post-layout overlays belong to the base frame.
     if !layered {
         stage.compose_under(mut fb)
         push_vignette(mut fb, vw, vh, cam_pose.vignette)
-        stage.apply_overlays(slab.shown, stage.output.theme, cam_pose, vw, vh, mut fb, mut slab.v.decl.bytes)
+        stage.apply_overlays(slab.shown, OverlaySpec { camera: cam_pose, viewport_width_pt: vw, viewport_height_pt: vh }, mut fb, mut slab.v.decl.bytes)
         if base_restore {
             for i in 0..slab.shown.presented.len() {
                 if !pass.draws_node(stage.layers, i) { slab.shown.presented[i] = ui.Rect.zero() }

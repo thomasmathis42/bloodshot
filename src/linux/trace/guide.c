@@ -1,6 +1,7 @@
 // Mid-shutter, mid-pixel pinhole paths for *correspondence*, never colour.
 #include "history.h"
 #include "fuzz.h"
+#include "mat_ext.h"
 
 // Follow the principal transmitted ray. Carry apparent displacement in the
 // front instance's frame. A plane parallel stack of thickness D contributes
@@ -20,7 +21,7 @@ static void transmitted(const World *w,Ray r,Hit h,Surface s,Guide *g,Echo *b) {
     float eta=s.front ? 1/ior : ior,ci=sat(-dot(s.frame.z,r.d)),ct;
     fresnel(ci,eta,&ct);
     if (ct<=0) return;
-    r=(Ray){offset(s.p,-s.geometric),unit(eta*r.d+(eta*ci-ct)*s.frame.z)};
+    r=(Ray){pt_offset(&s,-s.geometric),unit(eta*r.d+(eta*ci-ct)*s.frame.z)};
     h=pt_hit(w,r,.5f,Primary,0,FLT_MAX);
     if (!found(h)) return;
     z+=h.t*(s.front ? 1/ior : 1);
@@ -29,7 +30,7 @@ static void transmitted(const World *w,Ray r,Hit h,Surface s,Guide *g,Echo *b) {
   }
 }
 static void reflected(const World *w,Ray r,Surface s,Guide *g,Echo *b) {
-  Ray ray={offset(s.p,s.geometric),reflect(r.d,g->normal)};
+  Ray ray={pt_offset(&s,s.geometric),reflect(r.d,g->normal)};
   Hit h=pt_hit(w,ray,.5f,reflection_mask(&w->objects[g->id].m),0,FLT_MAX);
   if (!found(h)) return;
   g->second=h.t;
@@ -43,11 +44,20 @@ static void reflected(const World *w,Ray r,Surface s,Guide *g,Echo *b) {
 static void lighting(const World *w,const Surface *s,const Material *m,V view,Echo *b) {
   if (!w->light_count || m->finish.w>0 || peak(s->emission)>0) return;
   Lobes l=pt_finish(m,s,view);
-  V p=offset(s->p,s->geometric);
+  V p=pt_offset(s,s->geometric);
   float choose=(1+w->env_p)*.5f;
   Source center=pt_propose(w,p,.5f,.5f,choose,false);
-  if (center.pdf>0 && dot(s->frame.z,center.direction)>0)
-    b->visibility=lum(pt_visibility_from(w,p,center.direction,center.length,.5f,0,center.ignore));
+  if (center.pdf>0) {
+    float nd=dot(s->frame.z,center.direction);
+    if (nd>0) {
+      b->visibility=lum(pt_visibility_from(w,p,center.direction,center.length,.5f,0,center.ignore));
+    } else if (l.through>0 && nd<0) {
+      V bp=pt_offset(s,-s->geometric);
+      Source back=pt_propose(w,bp,.5f,.5f,choose,false);
+      if (back.pdf>0 && dot(s->frame.z,back.direction)<0)
+        b->visibility=lum(pt_visibility_from(w,bp,back.direction,back.length,.5f,0,back.ignore));
+    }
+  }
   if (center.delta && w->light_count==1) return;
   // Gauss-Legendre on the area light, stratified emitter selection. This
   // estimates low-frequency change; a narrow highlight can miss all taps.
@@ -82,11 +92,12 @@ static Guide pinpoint(const Exposure *e,Ray r,Lens l,Hit h,Echo *b) {
     if (!m->finish.w && !peak(s.emission)) {
       V ga=s.base;
       if (s.ao<1.f) ga*=lerp(s.ao,1.f,s.metal);
-      if (m->fuzz.w>0.f) {
-        float ef=fuzz_ltc(hi(1.e-5f,sat(dot(-r.d,s.frame.z))),bound(m->surface.x,.01f,1.f)).z;
-        ga=mix(ga,clip(m->fuzz.xyz),sat(sat(m->fuzz.w)*ef));
+      float fw=pt_fuzz_weight(m,&s);
+      if (fw>0.f) {
+        float ef=fuzz_ltc(hi(1.e-5f,sat(dot(-r.d,s.frame.z))),bound(pt_fuzz_rough(m,&s),.01f,1.f)).z;
+        ga=mix(ga,pt_fuzz_color(m,&s)*s.ao,sat(sat(fw)*ef));
       }
-      g.tint=vmax(ga,rgb(.015f));
+      g.tint=vmax(ga,rgb(.002f));
     }
     lighting(w,&s,m,-r.d,b);
   }

@@ -166,8 +166,13 @@ bool bs_fx_bind_surface(BsFxSurfaces *bank, const float *p, char *err, size_t ca
                       p[8] < 1 || p[8] > 4 || p[8] != floorf(p[8]) ||
                       p[9] < 0 || p[9] > 1 || fabsf(p[10]) > 180 || p[11] < 0.5f || p[11] > 3))
         return reject(err, cap, "invalid cloth material parameters");
-    for (unsigned i = p[8] == 0 ? 8 : 12; i < BS_FX_STRIDE; ++i)
-        if (p[i] != 0) return reject(err, cap, "unexpected surface effect parameters");
+    if (p[8] == 0) {
+        for (unsigned i = 8; i < 12; ++i)
+            if (p[i] != 0) return reject(err, cap, "unexpected surface effect parameters");
+    }
+    if (!isfinite(p[12]) || !isfinite(p[13]) || !isfinite(p[14]) ||
+        !isfinite(1.0f + p[12]) || !(1.0f + p[12] > 0.0f) || p[15] != 0.0f)
+        return reject(err, cap, "invalid surface camera transform");
     bank->armed = true;
     return true;
 }
@@ -259,6 +264,17 @@ bool bs_fx_surface(BsFx *fx, const float *p) {
     if (!pose(a, b, p[3], vertices, folded))
         return reject(fx->err, fx->cap, "folded or overlapping interpolated surface");
     Surface u = {{w, h}, a[0], a[1], {p[4], p[5], p[6], p[7]}};
+    if (p[12] != 0.0f || p[13] != 0.0f || p[14] != 0.0f) {
+        const double scale = 1.0 + (double)p[12], tx = (double)p[13], ty = (double)p[14];
+        for (unsigned k = 0; k < u.cols * u.rows; ++k) {
+            const double px = (double)vertices[k].x * scale + tx;
+            const double py = (double)vertices[k].y * scale + ty;
+            if (!(fabs(px) <= 1048576.0 && fabs(py) <= 1048576.0))
+                return reject(fx->err, fx->cap, "projected surface vertex out of range");
+            vertices[k].x = (float)px;
+            vertices[k].y = (float)py;
+        }
+    }
     id<MTLRenderPipelineState> pipeline = surface_pipeline(header != 0, folded, fx->err, fx->cap);
     if (!pipeline) return false;
     id<MTLBuffer> indices = surface_indices(u.cols);

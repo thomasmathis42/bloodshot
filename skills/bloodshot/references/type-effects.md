@@ -56,6 +56,8 @@ line.draw_with(mut stage, spot) { i, n =>
 | `MirrorReflect` | Vertical reflection across `at.y + gap_pt` with depth fade, `squash_y`, `skew_x`, blur, and optional animated ripple. Use `.draw_layer` + `.reflect_pose` to reflect animated poses. |
 | `HalationPass` / `draw_halated` | Two-width (tight + wide, optional ambient) linear-light glow. `draw_halated` places the glow layer behind a second crisp ink layer so the core never washes out; `.adjust` runs once over a `CanvasSpec.deep` frame with zero extra triangles. |
 | `TabularDigits` / `Odometer` | Cylindrical mechanical odometer (`1..=16` digits, commas, decimals, optional `prefix`/`suffix`). Top `carry_wheels` use exact cascading `9 -> 0` carry; lower wheels use bounded whole-turn reels (`<= max_digits_per_frame`) with per-wheel vertical `DirectionalBlur` before the aperture mask. Sync sound ticks to `Odometer.lock_time(col)`. |
+| `CaptionCue` / `draw_captions` | Word-timed captions (`CaptionWord`, `CaptionStyle`, `CaptionHighlight`: `.Ink`, `.Underline`, `.Tint`, optional `Stage.surface` plate), `active_caption`, and pure-Blood `format_srt` / `format_vtt(cues, word_timing)` export. |
+| `SvgStyle` / `draw_svg` | Draws a parsed `SvgDocument` (`parse_svg`) onto `Stage` (`src/stage/svg.blood`): filled compound paths with holes via `SvgPath.triangulate` (shared interior edges marked `TRI_SHARP_*`), stroked polylines via `SvgPath.flatten` (chunked across `CTX_STROKES`), `viewBox` mapping with centered aspect-preserving fit, `opacity`, optional `tint`, and atomic `max_tris` / `max_strokes` guards (`fails { Error }`). |
 
 ## Triangle budget and static tracked labels
 
@@ -64,5 +66,5 @@ line.draw_with(mut stage, spot) { i, n =>
 - For multi-layer heroes like `Odometer`, prefer `HalationPass.adjust` (on `CanvasSpec.deep: true`)
   over `draw_halated` so the wheel triangles are emitted once and the aperture mask stays strictly
   before halation.
-- `FaceTable.type_line` honors the caller's `loose` argument: pass `0.0` for static tracked labels
+- `FaceTable.type_line` honors `StyledTextSpec.loose`: keep `0.0` for static tracked labels
   so they do not consume `STAGE_MAX_GLIDES` (96) slots.

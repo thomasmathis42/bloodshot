@@ -18,23 +18,34 @@ enum {
     FirstPlumeTex=PlumeEmbersSlot+1,
     PlumeTexSlots=BS_PLUME_MAX*BsPlumeTexPerSlot,
     FirstPlumeLut=FirstPlumeTex+PlumeTexSlots,
+    LightTreeSlot=FirstPlumeLut+BS_PLUME_MAX,
 };
+static_assert(LightTreeSlot == 4318, "MapBank.lightTree id");
+// Append the per-volume buffers after the existing map layout.
+enum { FirstVolumeBounds=LightTreeSlot+1 };
+static_assert(FirstVolumeBounds == 4319, "MapBank.volumeBounds id");
 static const size_t kMaxPendingBytes = 128u << 20;
 static NSData *source;
 static uint64_t mapsGen;
 static uint32_t offsets[BS_MAP_MAX_COUNT], count;
 static id<MTLArgumentEncoder> layout;
 static id<MTLBuffer> table;
-static id<MTLBuffer> matExtBuf, mediumBuf, plumeTableBuf, plumeEmbersBuf;
+static id<MTLBuffer> matExtBuf, mediumBuf, plumeTableBuf, plumeEmbersBuf, lightTreeBuf;
 static id<MTLTexture> plumeStrong[PlumeTexSlots + BS_PLUME_MAX];
 static id<MTLResource> __unsafe_unretained plumeResident[PlumeTexSlots + BS_PLUME_MAX];
 static NSUInteger plumeResidentCount;
 static id<MTLSamplerState> samplers[BS_MAP_BIND_MODES];
 static id<MTLTexture> energy, textures[MapSlots], volTextures[BS_VOL3D_MAX_COUNT];
+static id<MTLBuffer> volBounds[BS_VOL3D_MAX_COUNT];
 static uint32_t volMapIndex[BS_VOL3D_MAX_COUNT], volCount;
-// Flat residency list (energy at 0, then unique published 2D/3D textures) backed by
-// strong references in energy, textures[], and volTextures[] for one useResources: call.
-static id<MTLResource> __unsafe_unretained residentRaw[MapSlots + BS_VOL3D_MAX_COUNT + 1];
+static uint8_t volNonzero[BS_VOL3D_MAX_COUNT]; // bits 0..3: any voxel R/G/B/A > 0
+// An animated volume is one bank record per frame. Slots stamped before the
+// current frame may be reused; residentRaw position of each slot in volResident.
+static uint64_t volStamp[BS_VOL3D_MAX_COUNT], volFrame;
+static NSUInteger volResident[BS_VOL3D_MAX_COUNT];
+// Flat residency list (energy at 0, then unique images, volumes and bounds) backed by
+// strong references in energy, textures[], volTextures[] and volBounds[].
+static id<MTLResource> __unsafe_unretained residentRaw[MapSlots + 2*BS_VOL3D_MAX_COUNT + 1];
 static NSUInteger residentCount;
 // Staged Private textures stay out of textures[]/layout/residentRaw until
 // bs_maps_flush completes their single batched upload + mipgen command buffer.
@@ -130,7 +141,14 @@ static bool setup(char *err,size_t cap) {
     pl.dataType=MTLDataTypeTexture;
     pl.textureType=MTLTextureType1D;
     pl.arrayLength=BS_PLUME_MAX;
-    layout=[dev newArgumentEncoderWithArguments:@[s,lut,t,me,md,vt,pt,pe,px,pl]];
+    MTLArgumentDescriptor *lt=[MTLArgumentDescriptor argumentDescriptor];
+    lt.index=LightTreeSlot;
+    lt.dataType=MTLDataTypePointer;
+    MTLArgumentDescriptor *vb=[MTLArgumentDescriptor argumentDescriptor];
+    vb.index=FirstVolumeBounds;
+    vb.dataType=MTLDataTypePointer;
+    vb.arrayLength=BS_VOL3D_MAX_COUNT;
+    layout=[dev newArgumentEncoderWithArguments:@[s,lut,t,me,md,vt,pt,pe,px,pl,lt,vb]];
     MTLSamplerDescriptor *desc=[MTLSamplerDescriptor new];
     desc.supportArgumentBuffers=YES;
     desc.minFilter=desc.magFilter=MTLSamplerMinMagFilterLinear;
@@ -155,6 +173,7 @@ static bool setup(char *err,size_t cap) {
     [layout setTexture:energy atIndex:BS_MAP_BIND_MODES];
     [layout setBuffer:nil offset:0 atIndex:MatExtSlot];
     [layout setBuffer:nil offset:0 atIndex:MediumSlot];
+    [layout setBuffer:nil offset:0 atIndex:LightTreeSlot];
     residentRaw[0]=energy;
     residentCount=1;
     return true;
@@ -219,7 +238,9 @@ bool bs_maps_prepare(const uint32_t *p,uint64_t n,char *err,size_t cap) {
     }
     for (uint32_t j=0;j<volCount;++j) {
         [layout setTexture:nil atIndex:j+FirstVolume];
+        [layout setBuffer:nil offset:0 atIndex:j+FirstVolumeBounds];
         volTextures[j]=nil;
+        volBounds[j]=nil;
         volMapIndex[j]=0;
     }
     volCount=0;
@@ -231,6 +252,7 @@ bool bs_maps_prepare(const uint32_t *p,uint64_t n,char *err,size_t cap) {
     ++mapsGen;
     return true;
 }
+uint64_t bs_maps_gen(void) { return mapsGen; }
 
 const uint32_t *bs_map_record(float index) {
     // Dome sources reserve half-integer IDs for filtered RGBE. Material
@@ -363,33 +385,89 @@ bool bs_maps_mat_ext(const BsMatExt *ext,char *err,size_t cap) {
         const bool srgb=(ref&BS_MASK_SRGB_BIT)!=0u;
         if (!upload(binding,srgb,err,cap)) { bs_maps_discard(); return false; }
     }
+    if (ext->weave_warp && !upload((float)(ext->weave_warp&BS_MASK_BIND_MASK),(ext->weave_warp&BS_MASK_SRGB_BIT)!=0u,err,cap)) {
+        bs_maps_discard();
+        return false;
+    }
     return true;
 }
 
-bool bs_maps_upload_vol3d(uint32_t mapIndex, uint32_t *outSlot, char *err, size_t cap) {
+void bs_maps_begin_volumes(void) { ++volFrame; }
+
+static uint32_t reusable_volume_slot(void) {
+    if (volCount<BS_VOL3D_MAX_COUNT) return volCount;
+    uint32_t oldest=BS_VOL3D_MAX_COUNT;
+    for (uint32_t j=0;j<volCount;++j) {
+        if (volStamp[j]<volFrame && (oldest==BS_VOL3D_MAX_COUNT || volStamp[j]<volStamp[oldest])) oldest=j;
+    }
+    return oldest;
+}
+
+// Build in the upload command buffer, before publishing either resource.
+// Cache and evict the two resources as a pair, including in the residency list.
+static id<MTLBuffer> volume_bounds(id<MTLCommandBuffer> cb, id<MTLTexture> tex, char *err, size_t cap) {
+    static id<MTLComputePipelineState> pipeline;
+    if (!pipeline) {
+        static const char code[] = {
+#embed "shaders/pathtrace_volume_bounds.metal.inc"
+        };
+        pipeline=bs_metal_compile_pipeline(bs_embed_msl(code,sizeof(code)),@"volume_bounds",err,cap);
+        if (!pipeline) return nil;
+    }
+    const NSUInteger nx=(tex.width+7)/8, ny=(tex.height+7)/8, nz=(tex.depth+7)/8;
+    id<MTLBuffer> bounds=[bs_metal_device() newBufferWithLength:nx*ny*nz*sizeof(simd_half4)
+                                                   options:MTLResourceStorageModePrivate];
+    if (!bounds) { bs_err_set(err,cap,"Scene3D volume bounds allocation failed"); return nil; }
+    id<MTLComputeCommandEncoder> ce=bs_metal_compute(cb,"Scene3D volume bounds",err,cap);
+    if (!ce) return nil;
+    [ce setComputePipelineState:pipeline];
+    [ce setTexture:tex atIndex:0];
+    [ce setBuffer:bounds offset:0 atIndex:0];
+    [ce dispatchThreads:MTLSizeMake(nx,ny,nz) threadsPerThreadgroup:MTLSizeMake(8,4,1)];
+    [ce endEncoding];
+    return bounds;
+}
+
+bool bs_maps_upload_vol3d(uint32_t mapIndex, uint32_t *outSlot, uint8_t *outNonzero, char *err, size_t cap) {
     if (!outSlot || !mapIndex) return fail(err,cap,"invalid Scene3D 3D volume index");
     for (uint32_t j=0;j<volCount;++j) {
-        if (volMapIndex[j]==mapIndex) { *outSlot=j; return true; }
+        if (volMapIndex[j]==mapIndex) {
+            volStamp[j]=volFrame; *outSlot=j;
+            if (outNonzero) *outNonzero=volNonzero[j];
+            return true;
+        }
     }
     const uint32_t *record=bs_map_record((float)mapIndex);
     if (!record) return fail(err,cap,"invalid Scene3D 3D volume map index");
     const uint32_t raw=record[0], h1=record[1];
     if ((raw&BS_MAP_VOL3D_BIT)==0u) return fail(err,cap,"Scene3D Medium3D volume is not a 3D volume record");
-    if (volCount>=BS_VOL3D_MAX_COUNT) return fail(err,cap,"Scene3D exceeds 64 active 3D volumes");
+    const uint32_t slot=reusable_volume_slot();
+    if (slot>=BS_VOL3D_MAX_COUNT) return fail(err,cap,"Scene3D exceeds 64 active 3D volumes in one frame");
     const size_t nx=raw&~(uint32_t)BS_MAP_FLAGS_MASK;
     const size_t ny=h1&BS_VOL3D_HEIGHT_MASK;
     const size_t nz=(h1>>BS_VOL3D_DEPTH_SHIFT)&BS_VOL3D_DEPTH_MASK;
     const bool vf16=(h1&BS_VOL3D_F16_BIT)!=0u;
+    uint8_t nzMask=0u;
     if (vf16) {
         const size_t words=2u*nx*ny*nz;
         for (size_t k=0;k<words;++k) {
             const uint32_t word=record[2+k];
+            const unsigned base=(unsigned)((k&1u)<<1);
             for (int lane=0;lane<2;++lane) {
                 const uint32_t hb=(word>>(lane*16))&0xffffu;
                 if ((hb&0x7c00u)==0x7c00u) return fail(err,cap,"invalid Scene3D Vol3D RGBA16F non-finite voxel");
                 if ((hb&0x8000u) && (hb&0x7fffu)) return fail(err,cap,"invalid Scene3D Vol3D RGBA16F negative voxel");
+                if (hb&0x7fffu) nzMask|=(uint8_t)(1u<<(base+(unsigned)lane));
             }
         }
+    } else {
+        const size_t words=nx*ny*nz;
+        uint32_t any=0u;
+        for (size_t k=0;k<words;++k) any|=record[2+k];
+        if (any&0x000000ffu) nzMask|=1u;
+        if (any&0x0000ff00u) nzMask|=2u;
+        if (any&0x00ff0000u) nzMask|=4u;
+        if (any&0xff000000u) nzMask|=8u;
     }
     const size_t bpr=(vf16 ? 8u : 4u)*nx;
     const size_t bpi=bpr*ny;
@@ -415,13 +493,20 @@ bool bs_maps_upload_vol3d(uint32_t mapIndex, uint32_t *outSlot, char *err, size_
                toTexture:tex destinationSlice:0 destinationLevel:0
        destinationOrigin:MTLOriginMake(0,0,0)];
     [blit endEncoding];
-    if (!bs_metal_finish(cb,"Scene3D 3D volume upload",err,cap)) return false;
-    const uint32_t slot=volCount++;
+    id<MTLBuffer> bounds=volume_bounds(cb,tex,err,cap);
+    if (!bounds || !bs_metal_finish(cb,"Scene3D 3D volume upload",err,cap)) return false;
+    if (slot==volCount) { ++volCount; volResident[slot]=residentCount; residentCount+=2; }
     volTextures[slot]=tex;
+    volBounds[slot]=bounds;
     volMapIndex[slot]=mapIndex;
+    volNonzero[slot]=nzMask;
+    volStamp[slot]=volFrame;
     [layout setTexture:tex atIndex:FirstVolume+slot];
-    residentRaw[residentCount++]=tex;
+    [layout setBuffer:bounds offset:0 atIndex:FirstVolumeBounds+slot];
+    residentRaw[volResident[slot]]=tex;
+    residentRaw[volResident[slot]+1]=bounds;
     *outSlot=slot;
+    if (outNonzero) *outNonzero=nzMask;
     return true;
 }
 
@@ -433,6 +518,18 @@ void bs_maps_set_mat_ext(id<MTLBuffer> buf) {
 void bs_maps_set_mediums(id<MTLBuffer> buf) {
     mediumBuf=buf;
     if (layout && table) [layout setBuffer:buf offset:0 atIndex:MediumSlot];
+}
+
+bool bs_maps_has_null_mediums(void) {
+    if (!mediumBuf || mediumBuf.length < 2u * sizeof(uint32_t)) return false;
+    if (mediumBuf.storageMode == MTLStorageModePrivate) return true;
+    const uint32_t *hdr = (const uint32_t *)mediumBuf.contents;
+    return hdr && hdr[1] > 0u;
+}
+
+void bs_maps_set_light_tree(id<MTLBuffer> buf) {
+    lightTreeBuf=buf;
+    if (layout && table) [layout setBuffer:buf offset:0 atIndex:LightTreeSlot];
 }
 
 void bs_maps_clear_plumes(void) {
@@ -487,6 +584,7 @@ void bs_maps_bind(id<MTLComputeCommandEncoder> ce) {
     if (mediumBuf) [ce useResource:mediumBuf usage:MTLResourceUsageRead];
     if (plumeTableBuf) [ce useResource:plumeTableBuf usage:MTLResourceUsageRead];
     if (plumeEmbersBuf) [ce useResource:plumeEmbersBuf usage:MTLResourceUsageRead];
+    if (lightTreeBuf) [ce useResource:lightTreeBuf usage:MTLResourceUsageRead];
     if (plumeResidentCount > 0) [ce useResources:plumeResident count:plumeResidentCount usage:MTLResourceUsageRead];
 }
 

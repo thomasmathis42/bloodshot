@@ -79,7 +79,8 @@ static V rgbe(uint32_t x) {
 }
 const char *pt_dome(World *w) {
   const float *c=w->c;
-  int mode=c[BS_CAM_HDRI_SOURCE];
+  // Half-integer image IDs request bilinear sampling over the same cached RGBE dome and CDF.
+  int mode=(int)floorf(c[BS_CAM_HDRI_SOURCE]);
   if (!mode) return NULL;
   Maps *maps=w->maps;
   Dome *sky=&maps->dome;
@@ -108,7 +109,7 @@ const char *pt_dome(World *w) {
       row_cos[y]=cosf(PI*y/ny);
       for (unsigned x=0;x<nx;x++) {
         unsigned i=y*nx+x;
-        float az=((x+.5f)/nx-.5f)*TAU;
+        float az=(.5f-(x+.5f)/nx)*TAU;
         V v=r ? rgbe(r[2+i]) : mode==-1 ? studio(az,el) : day_sky(az,el);
         pixels[i]=v;
         total+=(double)lum(v)*area;
@@ -122,13 +123,30 @@ const char *pt_dome(World *w) {
     for (unsigned y=0;y<=ny;y++)
       row_cdf[y]=cdf[(size_t)y*nx];
     free(sky->pixels); free(sky->cdf);
-    *sky=(Dome){mode,nx,ny,pixels,cdf};
+    *sky=(Dome){mode,nx,ny,pixels,cdf,++maps->next_stamp};
   }
   if (c[BS_CAM_HDRI_STRENGTH]>0 && sky->cdf[sky->width*sky->height]>0) {
     w->dome=sky;
     w->env_p=w->light_count ? c[BS_CAM_HDRI_PROB] : 1;
   }
   return NULL;
+}
+static inline bool dome_linear(const World *w) {
+  float s=w->c[BS_CAM_HDRI_SOURCE];
+  return s>0.f && s!=floorf(s);
+}
+// Match Metal's normalized linear sampler: repeat in longitude (u), clamp to edge in latitude (v).
+static V dome_bilinear(const Dome *d,float u,float v) {
+  float fw=(float)d->width,fh=(float)d->height;
+  float fx=u*fw-.5f,fy=bound(v*fh-.5f,0.f,fh-1.f);
+  float ix=floorf(fx),iy=floorf(fy);
+  float tx=fx-ix,ty=fy-iy;
+  int w=(int)d->width;
+  int x0=((int)ix%w+w)%w,x1=(x0+1)%w;
+  unsigned y0=(unsigned)iy,y1=y0+1<d->height ? y0+1 : y0;
+  const V *r0=d->pixels+(size_t)y0*d->width;
+  const V *r1=d->pixels+(size_t)y1*d->width;
+  return mix(mix(r0[x0],r0[x1],tx),mix(r1[x0],r1[x1],tx),ty);
 }
 static V cell_at(const World *w,unsigned i,unsigned y,float *pdf) {
   const Dome *d=w->dome;
@@ -138,9 +156,17 @@ static V cell_at(const World *w,unsigned i,unsigned y,float *pdf) {
 V pt_env(const World *w,V dir,float *pdf) {
   const Dome *d=w->dome;
   if (!finite3(dir)) { *pdf=0; return rgb(0); }
-  float u=.5f+(atan2f(dir.x,dir.z)-w->c[BS_CAM_HDRI_ROTATION])/TAU;
+  float u=.5f+(w->c[BS_CAM_HDRI_ROTATION]-atan2f(dir.x,dir.z))/TAU;
   float v=acosf(bound(dir.y,-1,1))/PI;
-  unsigned x=lo(d->width-1,(u-floorf(u))*d->width),y=lo(d->height-1,v*d->height);
+  float uf=u-floorf(u);
+  if (dome_linear(w)) {
+    if (uf>=1.f) uf=0.f;
+    unsigned x=lo(d->width-1,uf*d->width),y=lo(d->height-1,v*d->height);
+    unsigned i=y*d->width+x;
+    *pdf=w->env_p*(d->cdf[i+1]-d->cdf[i])/dome_row_area(d)[y];
+    return dome_bilinear(d,uf,v)*w->c[BS_CAM_HDRI_STRENGTH];
+  }
+  unsigned x=lo(d->width-1,uf*d->width),y=lo(d->height-1,v*d->height);
   return cell_at(w,y*d->width+x,y,pdf);
 }
 V pt_env_sample(const World *w,float a,float b,V *dir,float *pdf) {
@@ -159,10 +185,16 @@ V pt_env_sample(const World *w,float a,float b,V *dir,float *pdf) {
   double span=d->cdf[i+1]-d->cdf[i];
   a=span>0 ? sat((a-d->cdf[i])/span) : 0;
   unsigned x=i-base;
-  float phi=TAU*((x+a)/d->width-.5f)+w->c[BS_CAM_HDRI_ROTATION];
+  float phi=TAU*(.5f-(x+a)/d->width)+w->c[BS_CAM_HDRI_ROTATION];
   const float *rcos=dome_row_cos(d);
   float mu=lerp(rcos[y],rcos[y+1],b);
   float r=sqrtf(sat(1-mu*mu));
   *dir=v3(r*sinf(phi),mu,r*cosf(phi));
+  if (dome_linear(w)) {
+    *pdf=w->env_p*(d->cdf[i+1]-d->cdf[i])/dome_row_area(d)[y];
+    float u=((float)x+a)/(float)d->width;
+    float v=acosf(bound(mu,-1.f,1.f))/PI;
+    return dome_bilinear(d,u,v)*w->c[BS_CAM_HDRI_STRENGTH];
+  }
   return cell_at(w,i,y,pdf);
 }

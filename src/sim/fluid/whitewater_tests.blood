@@ -19,8 +19,8 @@ priv fn calm_pool_fixture(nx: u64, ny: u64, nz: u64, spacing: f32) -> Vec<Liquid
         for iz in 0..nz {
             for ix in 0..nx {
                 out.push(LiquidParticle {
-                    pos: v3(ix.to_f32() * spacing, iy.to_f32() * spacing, iz.to_f32() * spacing),
-                    vel: v3(0.0, 0.0, 0.0),
+                    position: v3(ix.to_f32() * spacing, iy.to_f32() * spacing, iz.to_f32() * spacing),
+                    velocity: v3(0.0, 0.0, 0.0),
                     radius: r,
                 })
             }
@@ -38,16 +38,16 @@ priv fn impinging_splash_fixture() -> Vec<LiquidParticle> {
         for iz in 2..5u64 {
             for ix in 2..5u64 {
                 out.push(LiquidParticle {
-                    pos: v3(ix.to_f32() * 0.02f32, 0.065f32 + iy.to_f32() * 0.015f32, iz.to_f32() * 0.02f32),
-                    vel: v3(0.0, -6.0, 0.0),
+                    position: v3(ix.to_f32() * 0.02f32, 0.065f32 + iy.to_f32() * 0.015f32, iz.to_f32() * 0.02f32),
+                    velocity: v3(0.0, -6.0, 0.0),
                     radius: 0.012f32,
                 })
             }
         }
     }
     // Sparse fast converging/ejecting rim pair high above the pool for spray.
-    out.push(LiquidParticle { pos: v3(0.05, 0.16, 0.06), vel: v3(4.0, 3.0, 0.0), radius: 0.012 })
-    out.push(LiquidParticle { pos: v3(0.07, 0.16, 0.06), vel: v3(-4.0, 3.0, 0.0), radius: 0.012 })
+    out.push(LiquidParticle { position: v3(0.05, 0.16, 0.06), velocity: v3(4.0, 3.0, 0.0), radius: 0.012 })
+    out.push(LiquidParticle { position: v3(0.07, 0.16, 0.06), velocity: v3(-4.0, 3.0, 0.0), radius: 0.012 })
     out
 }
 
@@ -92,12 +92,12 @@ priv fn foam_particles_bit_eq(a: [FoamParticle], b: [FoamParticle]) -> bool {
         let pa = a[i]
         let pb = b[i]
         if pa.kind != pb.kind { return false }
-        if std.f32.to_bits(pa.pos.x) != std.f32.to_bits(pb.pos.x) { return false }
-        if std.f32.to_bits(pa.pos.y) != std.f32.to_bits(pb.pos.y) { return false }
-        if std.f32.to_bits(pa.pos.z) != std.f32.to_bits(pb.pos.z) { return false }
-        if std.f32.to_bits(pa.vel.x) != std.f32.to_bits(pb.vel.x) { return false }
-        if std.f32.to_bits(pa.vel.y) != std.f32.to_bits(pb.vel.y) { return false }
-        if std.f32.to_bits(pa.vel.z) != std.f32.to_bits(pb.vel.z) { return false }
+        if std.f32.to_bits(pa.position.x) != std.f32.to_bits(pb.position.x) { return false }
+        if std.f32.to_bits(pa.position.y) != std.f32.to_bits(pb.position.y) { return false }
+        if std.f32.to_bits(pa.position.z) != std.f32.to_bits(pb.position.z) { return false }
+        if std.f32.to_bits(pa.velocity.x) != std.f32.to_bits(pb.velocity.x) { return false }
+        if std.f32.to_bits(pa.velocity.y) != std.f32.to_bits(pb.velocity.y) { return false }
+        if std.f32.to_bits(pa.velocity.z) != std.f32.to_bits(pb.velocity.z) { return false }
         if std.f32.to_bits(pa.radius) != std.f32.to_bits(pb.radius) { return false }
         if std.f32.to_bits(pa.lifetime) != std.f32.to_bits(pb.lifetime) { return false }
         if std.f32.to_bits(pa.max_lifetime) != std.f32.to_bits(pb.max_lifetime) { return false }
@@ -175,48 +175,48 @@ test "fluid.whitewater: bubble rises via buoyancy to foam and spray falls under 
         web_strength: 0.0,
     })
     sim.push(FoamParticle {
-        pos: v3(0.0, -0.08, 0.0),
-        vel: v3(0.0, 0.0, 0.0),
+        position: v3(0.0, -0.08, 0.0),
+        velocity: v3(0.0, 0.0, 0.0),
         radius: 0.002,
         lifetime: 4.0,
         max_lifetime: 4.0,
         kind: .Bubble,
     })
     sim.push(FoamParticle {
-        pos: v3(0.5, 1.0, 0.0),
-        vel: v3(0.0, 0.0, 0.0),
+        position: v3(0.5, 1.0, 0.0),
+        velocity: v3(0.0, 0.0, 0.0),
         radius: 0.002,
         lifetime: 4.0,
         max_lifetime: 4.0,
         kind: .Spray,
     })
 
-    let start_bubble_y = sim.particles[0].pos.y
-    let start_spray_y = sim.particles[1].pos.y
+    let start_bubble_y = sim.particles[0].position.y
+    let start_spray_y = sim.particles[1].position.y
     let saw_foam = false
     for _ in 0..15 {
         sim.step_sdf(empty, plane, 0.02f32, 0.02f32)
         if sim.particles[0].kind == .Foam { saw_foam = true }
     }
     assert sim.particles.len() == 2
-    assert sim.particles[0].pos.y > start_bubble_y + 0.05f32
+    assert sim.particles[0].position.y > start_bubble_y + 0.05f32
     assert saw_foam
-    assert sim.particles[1].pos.y < start_spray_y - 0.2f32
-    assert sim.particles[1].vel.y < -1.0f32
+    assert sim.particles[1].position.y < start_spray_y - 0.2f32
+    assert sim.particles[1].velocity.y < -1.0f32
 }
 
 test "fluid.whitewater: cloud exports, foam map, and materials are valid" {
     let sim = WhitewaterSim.new(WhitewaterConfig { web_strength: 0.6, web_radius: 0.05, seed: 99 })
     sim.push(FoamParticle {
-        pos: v3(0.1, 0.2, 0.1), vel: v3(2.0, 3.0, 0.0),
+        position: v3(0.1, 0.2, 0.1), velocity: v3(2.0, 3.0, 0.0),
         radius: 0.003, lifetime: 1.0, max_lifetime: 1.0, kind: .Spray,
     })
     sim.push(FoamParticle {
-        pos: v3(0.1, 0.0, 0.1), vel: v3(0.5, 0.0, 0.2),
+        position: v3(0.1, 0.0, 0.1), velocity: v3(0.5, 0.0, 0.2),
         radius: 0.004, lifetime: 1.0, max_lifetime: 1.0, kind: .Foam,
     })
     sim.push(FoamParticle {
-        pos: v3(0.1, -0.1, 0.1), vel: v3(0.0, 0.8, 0.0),
+        position: v3(0.1, -0.1, 0.1), velocity: v3(0.0, 0.8, 0.0),
         radius: 0.002, lifetime: 1.0, max_lifetime: 1.0, kind: .Bubble,
     })
 
@@ -326,8 +326,8 @@ test "fluid.wetmap: drying, slope drip, and oriented-quad particle stamping" {
     // stamp_particles hits only particles strictly within contact_dist on a vertical wall (z = 2).
     let wall = Wetmap.new(WetmapConfig { width_m: 1.0, height_m: 1.0, nx: 32u32, ny: 32u32 })
     let pts = [
-        LiquidParticle { pos: v3(0.25, 0.5, 2.01), radius: 0.03 }, // inside 0.05 m
-        LiquidParticle { pos: v3(0.75, 0.5, 2.10), radius: 0.03 }, // outside 0.05 m
+        LiquidParticle { position: v3(0.25, 0.5, 2.01), radius: 0.03 }, // inside 0.05 m
+        LiquidParticle { position: v3(0.75, 0.5, 2.10), radius: 0.03 }, // outside 0.05 m
     ]
     wall.stamp_particles(pts, WetmapQuad {
         origin: v3(0.0, 0.0, 2.0),
@@ -377,5 +377,69 @@ test "fluid.whitewater_wetmap: bit-identical determinism across two runs" {
     assert fa.data.len() == fb.data.len()
     for i in 0..fa.data.len() {
         assert std.f32.to_bits(fa.data[i]) == std.f32.to_bits(fb.data[i])
+    }
+}
+
+@overflow(wrap)
+priv fn whitewater_digest(ps: [FoamParticle]) -> u64 {
+    let h = 0xcbf2_9ce4_8422_2325u64
+    let p = 0x100_0000_01b3u64
+    h = (h ^ ps.len()) * p
+    for i in 0..ps.len() {
+        let f = ps[i]
+        h = (h ^ std.f32.to_bits(f.position.x).to_u64()) * p
+        h = (h ^ std.f32.to_bits(f.position.y).to_u64()) * p
+        h = (h ^ std.f32.to_bits(f.position.z).to_u64()) * p
+        h = (h ^ std.f32.to_bits(f.velocity.x).to_u64()) * p
+        h = (h ^ std.f32.to_bits(f.velocity.y).to_u64()) * p
+        h = (h ^ std.f32.to_bits(f.velocity.z).to_u64()) * p
+        h = (h ^ std.f32.to_bits(f.radius).to_u64()) * p
+        h = (h ^ std.f32.to_bits(f.lifetime).to_u64()) * p
+        h = (h ^ std.f32.to_bits(f.max_lifetime).to_u64()) * p
+        let k: u64 = match f.kind { .Spray => 1, .Foam => 2, .Bubble => 3 }
+        h = (h ^ k) * p
+    }
+    h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn step_whitewater_zero_alloc(mut sim: WhitewaterSim, fluid: [LiquidParticle], dt: f32) {
+    sim.step(fluid, dt)
+}
+
+test "fluid.whitewater: warm step reuses scratch buffers" {
+    provide { std.sys.SystemStdio } {
+        let splash = impinging_splash_fixture()
+        let sim = WhitewaterSim.new(WhitewaterConfig {
+            smooth_radius: 0.045, trapped_air_min: 2.0, trapped_air_max: 12.0,
+            emit_trapped_air: 180.0, emit_subsurface_bubbles: 80.0,
+            max_particles: 64u32, seed: 1337,
+        })
+        // Warm up until particle cap and scratch capacities stabilize.
+        for _ in 0..4 { sim.step(splash, 0.03f32) }
+        let a0 = std.perf.heap_allocs()
+        sim.step(splash, 0.03f32)
+        let warm_allocs = std.perf.heap_allocs() - a0
+        let hash = whitewater_digest(sim.particles)
+        std.sys.Stdio.eprintln("whitewater_scratch warm_allocs=$warm_allocs count=${sim.particles.len()} hash=$hash")
+        assert warm_allocs == 0
+        step_whitewater_zero_alloc(mut sim, splash, 0.03f32)
+
+        // Reusing a larger ParticleHash for a smaller point set must shrink buckets.len() to match
+        // a fresh build (callers mask with buckets.len() - 1) without allocating.
+        let big: Vec<V3> = []
+        for i in 0..100 { big.push(v3(i.to_f32() * 0.01, 0.0, 0.0)) }
+        let small: Vec<V3> = [v3(0.0, 0.0, 0.0), v3(0.02, -0.01, 0.03), v3(-0.05, 0.04, 0.0)]
+        let reused = build_particle_hash(big, 0.04f32)
+        let fresh = build_particle_hash(small, 0.04f32)
+        let b0 = std.perf.heap_allocs()
+        build_particle_hash_into(small, 0.04f32, mut reused)
+        assert std.perf.heap_allocs() - b0 == 0
+        assert reused.buckets.len() == fresh.buckets.len()
+        assert reused.next.len() == fresh.next.len()
+        assert reused.cells.len() == fresh.cells.len()
+        for i in 0..fresh.buckets.len() { assert reused.buckets[i] == fresh.buckets[i] }
+        for i in 0..fresh.next.len() { assert reused.next[i] == fresh.next[i] }
+        for i in 0..fresh.cells.len() { assert reused.cells[i] == fresh.cells[i] }
     }
 }

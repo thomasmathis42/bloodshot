@@ -62,7 +62,37 @@ static void run_stamp_lower_tests(void) {
         "#else\n#ifndef BM_IN\nint c;\n#endif\n#endif\n",
         "\nint c;");
 
+    // Numeric #define literals: unsigned ints, decimal floats, scientific notation.
+    expect_prepare_ok(
+        PRE
+        "#define BM_RIVER_IOR 1.333f\n"
+        "#ifndef BM_RIVER_IOR\n"
+        "#define BM_RIVER_IOR 9.9f\n"
+        "#endif\n"
+        "#define BM_U 16u\n"
+        "#define BM_UU 32U\n"
+        "#define BM_DOT .5F\n"
+        "#define BM_TRAIL 2.\n"
+        "#define BM_SCI 1.25e-4f\n"
+        "#define BM_SCIP 3E+2\n"
+        "float a = BM_RIVER_IOR + BM_DOT + BM_TRAIL + BM_SCI + BM_SCIP;\n"
+        "uint b = BM_U + BM_UU;\n",
+        "\nfloat a = 1.333f + .5F + 2. + 1.25e-4f + 3E+2;\n"
+        "uint b = 16u + 32U;");
+
     // Rejections in prepare().
+    expect_prepare_err(PRE "#define BM_EXPR 1.0f + 2.0f\n", "unsupported preprocessor directive");
+    expect_prepare_err(PRE "#define BM_PAREN (1.0f)\n", "unsupported preprocessor directive");
+    expect_prepare_err(PRE "#define BM_NEG -1.0f\n", "unsupported preprocessor directive");
+    expect_prepare_err(PRE "#define BM_DOT .\n", "unsupported preprocessor directive");
+    expect_prepare_err(PRE "#define BM_DOTF .f\n", "unsupported preprocessor directive");
+    expect_prepare_err(PRE "#define BM_INTF 1f\n", "unsupported preprocessor directive");
+    expect_prepare_err(PRE "#define BM_FLTU 1.0u\n", "unsupported preprocessor directive");
+    expect_prepare_err(PRE "#define BM_EXP 1e\n", "unsupported preprocessor directive");
+    expect_prepare_err(PRE "#define BM_EXPS 1e+\n", "unsupported preprocessor directive");
+    expect_prepare_err(PRE "#define BM_DUP 1.2.3\n", "unsupported preprocessor directive");
+    expect_prepare_err(PRE "#define BM_BIG 12345678901\n", "unsupported preprocessor directive");
+    expect_prepare_err(PRE "#define BM_ID foo\n", "unsupported preprocessor directive");
     expect_prepare_err("int x;", "expected BmCustomUni preamble");
     expect_prepare_err(PRE "int abiFoo = 0;", "unsupported stamp declaration, resource or loop");
     expect_prepare_err(PRE "while (1) {}", "unsupported stamp declaration, resource or loop");
@@ -194,6 +224,40 @@ static void run_stamp_lower_tests(void) {
         err = (BsErr){0};
         assert(!bs_stamp_bindings((const uint8_t *)bad_b, sizeof bad_b, &mask, &err));
         assert(strcmp(err.msg, "unexpected storage binding") == 0);
+    }
+
+    // Helper `device (uchar4|half4) &` parameters lower to `abiPixels` indices
+    // and kernel call sites pass `uint(idx)` instead of an unpacked rvalue.
+    {
+        const char *src = PRE
+            "inline void write_px(device uchar4 &dst, float3 c) {\n"
+            "    float4 d = float4(dst.bgra) / 255.0f;\n"
+            "    dst = uchar4(float4(c + d.rgb, 1.0f));\n"
+            "}\n"
+            "kernel void k(device uchar4 *img [[buffer(0)]], constant BmCustomUni &u [[buffer(1)]], "
+            "uint2 gid [[thread_position_in_grid]]) {\n"
+            "    uint idx = gid.x;\n"
+            "    write_px(img[idx], float3(1.0f));\n"
+            "}\n";
+        BsStampPlan plan = {0};
+        BsErr err = {0};
+        assert(bs_stamp_plan(src, strlen(src), "k", "", 0, false, false, false, false, false, &plan, &err));
+        assert(plan.len == 1);
+        const char *hlsl = plan.items[0].hlsl;
+        assert(strstr(hlsl, "inline void write_px(uint dst, float3 c)") != NULL);
+        assert(strstr(hlsl, "abiRGBA(abiPixels[dst]).bgra") != NULL);
+        assert(strstr(hlsl, "abiPixels[dst]=abiPack(uint4(") != NULL);
+        assert(strstr(hlsl, "write_px(uint(idx), float3(1.0f));") != NULL);
+        bs_stamp_plan_free(&plan);
+
+        // Reject passing a non-destination argument to a device pixel reference.
+        const char *bad = PRE
+            "inline void write_px(device uchar4 &dst) { dst = uchar4(0); }\n"
+            "kernel void k(device uchar4 *img [[buffer(0)]], constant BmCustomUni &u [[buffer(1)]], "
+            "uint2 gid [[thread_position_in_grid]]) { uchar4 v = uchar4(0); write_px(v); }\n";
+        err = (BsErr){0};
+        assert(!bs_stamp_plan(bad, strlen(bad), "k", "", 0, false, false, false, false, false, &plan, &err));
+        assert(strcmp(err.msg, "device pixel reference requires destination subscript") == 0);
     }
 
     #undef PRE

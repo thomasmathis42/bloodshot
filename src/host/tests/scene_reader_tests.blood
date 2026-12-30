@@ -11,9 +11,9 @@ impl Painter for Slide {
         v.stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
             let black = ui.Color.from_rgb(0u32, 1.0)
             let red = ui.Color.from_rgb(rig.shade, 1.0)
-            let _ = draw_panel(mut v, "base", ui.Rect.new(0.0, 0.0, 64.0, 32.0), 0.0, black, black, 0.0, 0.0)
+            let _ = draw_panel(mut v, "base", ui.Rect.new(0.0, 0.0, 64.0, 32.0), PanelSpec { fill: black })
             stage.layer_begin(v, bloodshot.gpu.LayerTransform.identity().faded(0.5))
-            let _ = draw_panel(mut v, "card", ui.Rect.new(at, 4.0, 9.0, 9.0), 0.0, red, red, 0.0, 0.0)
+            let _ = draw_panel(mut v, "card", ui.Rect.new(at, 4.0, 9.0, 9.0), PanelSpec { fill: red })
             stage.layer_end(v)
         }
     }

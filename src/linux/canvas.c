@@ -51,8 +51,8 @@ typedef struct {
   float outer[16];
   uint32_t group;
   WGPUTexture surface;
-  bool drawn, ready, finished, high, grade;
-  float cinema[BS_CINEMA_SLOTS];
+  bool drawn, ready, finished, high, grade, deep;
+  float cinema[BS_PRINT_SLOTS];
   Negative film;
   uint64_t exr_handle, exr_picture;
   float exr_gain;
@@ -122,7 +122,7 @@ static bool prepare(WGPUDevice d, uint32_t w, uint32_t h) {
   gpu.routes.empty = buffer(d, 16, WGPUBufferUsage_Storage);
   gpu.routes.isolated = buffer(d, 16, WGPUBufferUsage_Storage);
   gpu.canvas = buffer(d, 16ull * w * h, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc);
-  gpu.sum = buffer(d, 16ull * w * h, WGPUBufferUsage_Storage);
+  gpu.sum = buffer(d, 16ull * w * h, WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc);
   gpu.output = buffer(d, 4ull * frame.params.stride * h,
                       WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc);
   gpu.params = buffer(d, sizeof frame.params,
@@ -159,7 +159,7 @@ static void draw(void *ctx, void *device, void *encoder, void *target,
   for (unsigned i = 0; i < UI_MAX_EXTERNAL; ++i) {
     if (frame.links[i]) { has_links = true; break; }
   }
-  if (!frame.stamps && !frame.count && !geometry.count && !frame.film.active &&
+  if (!frame.deep && !frame.stamps && !frame.count && !geometry.count && !frame.film.active &&
       !frame.params.layer[BS_LAYER_BLUR] && !frame.params.layer[BS_LAYER_ROUTE] &&
       !frame.group && !selected && !frame.surface && !has_links && !has_grade &&
       !has_paper && frame.params.flags == BS_CANVAS_SINGLE_FINAL &&
@@ -185,12 +185,13 @@ static void draw(void *ctx, void *device, void *encoder, void *target,
   bool print = frame.film.active &&
                (frame.params.flags & BS_CANVAS_RESOLVE_MASK) == BS_CANVAS_RESOLVE_MASK;
   if (print) {
-    const char *error = bs_develop(&frame.film,frame.cinema,frame.params.seed);
+    const char *error = bs_develop_print(&frame.film,frame.cinema,frame.params.seed);
     if (error) { fail(error); return; }
   }
   WGPUQueue q = wgpuDeviceGetQueue(device);
   if (print)
     wgpuQueueWriteBuffer(q, gpu.plate, 0, frame.film.sample.px, 16ull * w * h);
+  if (frame.deep) frame.params.flags |= BS_CANVAS_DEEP_OUT;
   wgpuQueueWriteBuffer(q, gpu.params, 0, &frame.params, sizeof frame.params);
   wgpuQueueRelease(q);
   const WGPUBuffer bufs[] = {
@@ -226,8 +227,11 @@ uint64_t bloodshot_canvas_4x_open(uint32_t w, uint32_t h) {
   high = ui_gpu_create(NULL, w, h, 4);
   return high ? ++generation : 0;
 }
+extern void bs_video_bind_invalidate_slot(bool, uint64_t, uint32_t);
+extern void bs_video_bind_invalidate_high(uint64_t);
 void bloodshot_canvas_4x_close(uint64_t id) {
   if (high && id == generation) {
+    bs_video_bind_invalidate_high(id);
     ui_gpu_destroy(high);
     high = NULL;
   }
@@ -241,6 +245,8 @@ uint64_t bloodshot_canvas_4x_font(uint64_t id, uint32_t slot,
 uint64_t bloodshot_canvas_4x_image(uint64_t id, uint32_t slot,
                                       const uint8_t *rgba, uint64_t len,
                                       uint32_t w, uint32_t h) {
+  if (slot & UI_IMAGE_EXTERNAL)
+    bs_video_bind_invalidate_slot(true, id, slot & ~UI_IMAGE_EXTERNAL);
   return high && id == generation &&
          ui_gpu_upload_image(high, slot, rgba, len, w, h);
 }
@@ -298,6 +304,10 @@ uint64_t bloodshot_canvas_begin(uint64_t av, uint32_t blur, float weight,
   frame.drawn = frame.ready = false;
   frame.finished = frame.film.traced = false;
   frame.exr_handle = 0;
+  const bool deep = (flags & BS_CANVAS_BEGIN_DEEP) != 0u;
+  if (blur && !(flags & BS_CANVAS_FIRST) && deep != frame.deep)
+    return fail("a shutter cannot change canvas between its samples");
+  frame.deep = deep;
   frame.params.flags = blur ? (flags & BS_CANVAS_BLUR_MASK) : BS_CANVAS_SINGLE_TAP;
   frame.params.weight = blur ? weight : 1;
   return 1;
@@ -355,11 +365,11 @@ uint64_t bloodshot_canvas_arm_base(uint64_t host, uint32_t w, uint32_t h,
     return 0;
   if ((tails & BS_CANVAS_TAIL_LENS) && (!lens || nl < 16))
     return fail("Linux lens or invalid stamp list");
-  float cinema[BS_CINEMA_SLOTS] = {0};
+  float cinema[BS_PRINT_SLOTS] = {0};
   cinema[BS_CINEMA_STAR] = BS_CINEMA_STAR_INHERIT;
   bool want_grade = false;
   if (tails & BS_CANVAS_TAIL_GRADE) {
-    const char *gerr = bs_canvas_parse_grade(grade, ng, cinema, &want_grade);
+    const char *gerr = bs_canvas_parse_grade_print(grade, ng, cinema, &want_grade);
     if (gerr) return fail(gerr);
   }
   uint32_t staged_count = count;
@@ -520,6 +530,17 @@ uint64_t bloodshot_canvas_read_bgra(uint8_t *out, uint64_t n, uint32_t w,
                                                frame.params.seed));
 }
 
+uint64_t bloodshot_canvas_read_rgba16(uint8_t *out, uint64_t n, uint32_t w,
+                                      uint32_t h) {
+  return bs_canvas_read_rgba16(&(BsCanvasReadRgba16Spec){
+      .ready = frame.finished, .deep = frame.deep, .film = frame.film.active,
+      .grade = bs_canvas_has_grade(frame.grade, frame.params.grade),
+      .fw = frame.w, .fh = frame.h, .w = w, .h = h, .seed = frame.params.seed,
+      .instance = NULL, .device = gpu.device, .sum = gpu.sum,
+      .staging = &gpu.staging, .cinema = frame.cinema, .out = out, .n = n,
+      .err = frame.error, .err_cap = sizeof frame.error});
+}
+
 uint64_t bloodshot_canvas_read_preview(uint8_t *out, uint64_t n, uint32_t w,
                                           uint32_t h, uint32_t dw, uint32_t dh,
                                           uint32_t left, uint32_t top,
@@ -595,8 +616,11 @@ uint64_t bloodshot_pathtrace_linear_reveal(
     const uint32_t *s, uint64_t ns, const uint32_t *maps, uint64_t nm,
     const float *p, uint64_t np, const float *reveal, uint64_t nr,
     uint32_t w, uint32_t h, float *out, uint64_t len) {
-  if (nr != 0u && (!reveal || nr != 20u)) return fail("Scene3D pass reveal expects 0 or 20 floats");
-  return bloodshot_pathtrace_control(v,nv,i,ni,s,ns,maps,nm,p,np,w,h,0,out,len);
+  const char *re = pt_reveal_pending(reveal, nr);
+  if (re) return fail(re);
+  uint64_t ok = bloodshot_pathtrace_control(v,nv,i,ni,s,ns,maps,nm,p,np,w,h,0,out,len);
+  pt_reveal_clear_pending();
+  return ok;
 }
 uint64_t bloodshot_pathtrace_linear_spheres(
     const float *v, uint64_t nv, const uint32_t *i, uint64_t ni,
@@ -605,12 +629,11 @@ uint64_t bloodshot_pathtrace_linear_spheres(
     const uint32_t *sp_ext, uint64_t nsp_e,
     const uint32_t *sp_spans, uint64_t nsp_s, const float *sp_mats, uint64_t nsp_m,
     uint32_t w, uint32_t h, float *out, uint64_t len) {
-  if ((nsp_f > 0u && !spheres) || (nsp_e > 0u && !sp_ext) ||
-      (nsp_s > 0u && !sp_spans) || (nsp_m > 0u && !sp_mats) ||
-      (nsp_f % 4u) != 0u || (nsp_s % 2u) != 0u || nsp_m != (nsp_s / 2u) * 104u ||
-      (nsp_e != 0u && (nsp_f / 4u > UINT64_MAX / 8u || nsp_e != (nsp_f / 4u) * 8u)))
-    return fail("invalid Scene3D sphere cloud slices");
-  return bloodshot_pathtrace_control(v,nv,i,ni,s,ns,maps,nm,p,np,w,h,0,out,len);
+  const char *se = pt_spheres_pending(spheres, nsp_f, sp_ext, nsp_e, sp_spans, nsp_s, sp_mats, nsp_m);
+  if (se) return fail(se);
+  uint64_t ok = bloodshot_pathtrace_control(v,nv,i,ni,s,ns,maps,nm,p,np,w,h,0,out,len);
+  pt_spheres_clear_pending();
+  return ok;
 }
 uint64_t bloodshot_pathtrace_linear_mat_ext(
     const float *v, uint64_t nv, const uint32_t *i, uint64_t ni,
@@ -618,9 +641,11 @@ uint64_t bloodshot_pathtrace_linear_mat_ext(
     const float *p, uint64_t np, const uint32_t *exts, uint64_t nexts,
     const uint32_t *ext_of_draw, uint64_t ndraws,
     uint32_t w, uint32_t h, float *out, uint64_t len) {
-  if ((nexts > 0u && !exts) || (ndraws > 0u && !ext_of_draw) || (nexts % BS_MAT_EXT_WORDS) != 0u)
-    return fail("invalid Scene3D MatExt slices");
-  return bloodshot_pathtrace_control(v,nv,i,ni,s,ns,maps,nm,p,np,w,h,0,out,len);
+  const char *me = pt_mat_ext_pending(exts, nexts, ext_of_draw, ndraws);
+  if (me) return fail(me);
+  uint64_t ok = bloodshot_pathtrace_control(v,nv,i,ni,s,ns,maps,nm,p,np,w,h,0,out,len);
+  pt_mat_ext_clear_pending();
+  return ok;
 }
 uint64_t bloodshot_pathtrace_linear_mediums(
     const float *v, uint64_t nv, const uint32_t *i, uint64_t ni,
@@ -629,10 +654,11 @@ uint64_t bloodshot_pathtrace_linear_mediums(
     const uint32_t *ext_of_draw, uint64_t ndraws,
     const uint32_t *mediums, uint64_t nmed,
     uint32_t w, uint32_t h, float *out, uint64_t len) {
-  if ((nexts > 0u && !exts) || (ndraws > 0u && !ext_of_draw) || (nexts % BS_MAT_EXT_WORDS) != 0u ||
-      (nmed > 0u && !mediums) || (nmed % 24u) != 0u)
-    return fail("invalid Scene3D MatExt/Medium3D slices");
-  return bloodshot_pathtrace_control(v,nv,i,ni,s,ns,maps,nm,p,np,w,h,0,out,len);
+  const char *mde = pt_mediums_pending(mediums, nmed);
+  if (mde) return fail(mde);
+  uint64_t ok = bloodshot_pathtrace_linear_mat_ext(v,nv,i,ni,s,ns,maps,nm,p,np,exts,nexts,ext_of_draw,ndraws,w,h,out,len);
+  pt_mediums_clear_pending();
+  return ok;
 }
 uint64_t bloodshot_pathtrace_chart(const float *c, uint64_t nc, float *out, uint64_t n) {
   frame.error[0] = 0;

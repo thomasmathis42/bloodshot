@@ -8,6 +8,7 @@
 #error "text_font_cache_mac.m requires -fobjc-arc"
 #endif
 
+#import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreText/CoreText.h>
 #import <Foundation/Foundation.h>
@@ -90,33 +91,38 @@ static CTFontRef with_weight(CTFontRef base, CGFloat pt, uint8_t w) {
     return base;
 }
 
-// Exact replica of `with_tabular_digits` in `pkg/ui/mac/metal_mac.m:331-354`.
+// Exact replica of `with_tabular_digits` in `pkg/ui/mac/metal_mac.m`:
+// monospaced/tabular lining figures plus case-sensitive layout so ':' sits at digit height.
 static CTFontRef with_tabular_digits(CTFontRef base, CGFloat pt) {
     if (!base) return NULL;
-    int ftype = 6;
-    int fsel = 0;
-    CFNumberRef fn_type = CFNumberCreate(NULL, kCFNumberIntType, &ftype);
-    CFNumberRef fn_sel = CFNumberCreate(NULL, kCFNumberIntType, &fsel);
-    const void *fkeys[2] = { kCTFontFeatureTypeIdentifierKey, kCTFontFeatureSelectorIdentifierKey };
-    const void *fvals[2] = { fn_type, fn_sel };
-    CFDictionaryRef feat = CFDictionaryCreate(
-        NULL, fkeys, fvals, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks
-    );
-    const void *farr_vals[1] = { feat };
-    CFArrayRef farr = CFArrayCreate(NULL, farr_vals, 1, &kCFTypeArrayCallBacks);
+    static const int types[2] = { kNumberSpacingType, kCaseSensitiveLayoutType };
+    static const int sels[2]  = { kMonospacedNumbersSelector, kCaseSensitiveLayoutOnSelector };
+    CFMutableArrayRef farr = CFArrayCreateMutable(NULL, 2, &kCFTypeArrayCallBacks);
+    for (int i = 0; i < 2 && farr; i++) {
+        int ftype = types[i];
+        int fsel = sels[i];
+        CFNumberRef fn_type = CFNumberCreate(NULL, kCFNumberIntType, &ftype);
+        CFNumberRef fn_sel = CFNumberCreate(NULL, kCFNumberIntType, &fsel);
+        const void *fkeys[2] = { kCTFontFeatureTypeIdentifierKey, kCTFontFeatureSelectorIdentifierKey };
+        const void *fvals[2] = { fn_type, fn_sel };
+        CFDictionaryRef feat = (fn_type && fn_sel)
+            ? CFDictionaryCreate(NULL, fkeys, fvals, 2, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks)
+            : NULL;
+        if (feat) CFArrayAppendValue(farr, feat);
+        if (feat) CFRelease(feat);
+        if (fn_sel) CFRelease(fn_sel);
+        if (fn_type) CFRelease(fn_type);
+    }
     const void *akeys[1] = { kCTFontFeatureSettingsAttribute };
     const void *avals[1] = { farr };
-    CFDictionaryRef attrs = CFDictionaryCreate(
-        NULL, akeys, avals, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks
-    );
-    CTFontDescriptorRef desc = CTFontDescriptorCreateWithAttributes(attrs);
+    CFDictionaryRef attrs = farr
+        ? CFDictionaryCreate(NULL, akeys, avals, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks)
+        : NULL;
+    CTFontDescriptorRef desc = attrs ? CTFontDescriptorCreateWithAttributes(attrs) : NULL;
     CTFontRef tab = desc ? CTFontCreateCopyWithAttributes(base, pt, NULL, desc) : NULL;
     if (desc) CFRelease(desc);
-    CFRelease(attrs);
-    CFRelease(farr);
-    CFRelease(feat);
-    CFRelease(fn_sel);
-    CFRelease(fn_type);
+    if (attrs) CFRelease(attrs);
+    if (farr) CFRelease(farr);
     if (tab) {
         CFRelease(base);
         return tab;
@@ -185,7 +191,14 @@ CTFontRef bs_tm_get_font_locked(uint16_t size_milli, uint8_t face) {
     if (base) {
         // User-registered slot takes priority, matching `metal_mac.m:357-362`.
     } else if (face == BS_FACE_MONO) {
-        base = CTFontCreateUIFontForLanguage(kCTFontUIFontUserFixedPitch, pt, NULL);
+        // monospacedSystemFontOfSize:weight: resolves to SF Mono (.AppleSystemUIFontMonospaced-Regular),
+        // matching `pkg/ui/mac/metal_mac.m`. CoreText's fixed-pitch UI font resolves to Menlo on macOS,
+        // so keep it only as a fallback.
+        @autoreleasepool {
+            NSFont *mono = [NSFont monospacedSystemFontOfSize:pt weight:NSFontWeightRegular];
+            if (mono) base = (__bridge_retained CTFontRef)mono;
+        }
+        if (!base) base = CTFontCreateUIFontForLanguage(kCTFontUIFontUserFixedPitch, pt, NULL);
         if (!base) base = CTFontCreateWithName(CFSTR("Menlo-Regular"), pt, NULL);
     } else if (face == BS_FACE_LIGHT) {
         base = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, pt, NULL);
@@ -271,7 +284,10 @@ static NSString *bind_project_font_locked(NSURL *url, uint8_t slot, NSString *me
     if (g_user_faces[slot]) {
         NSURL *bound = CFBridgingRelease(CTFontDescriptorCopyAttribute(g_user_faces[slot], kCTFontURLAttribute));
         NSString *name = CFBridgingRelease(CTFontDescriptorCopyAttribute(g_user_faces[slot], kCTFontNameAttribute));
-        if ([bound isEqual:url] && (!member || ([name isEqual:member] && [g_digests[slot] isEqual:sha]))) return nil;
+        const bool sameMember = !member || [name isEqual:member];
+        const bool sameDigest = !sha || (g_digests[slot] ? [g_digests[slot] isEqual:sha]
+                                                         : font_file_matches(url, sha, false));
+        if ([bound isEqual:url] && sameMember && sameDigest) return nil;
         return project_fonts_sealed ? @"slot already bound to a different face; restart preview after changing fonts"
                                     : @"slot already bound to a different face";
     }
@@ -323,18 +339,22 @@ BLOODSHOT_EXPORT uint64_t bloodshot_project_font(
 ) {
     @autoreleasepool {
         if (!path || !path_len || path_len > BS_MAX_PATH_BYTES || path[0] != '/' || memchr(path, 0, path_len)
-            || slot < BS_FACE_USER || slot >= BS_FACE_SLOTS || !text || !len || len > 2048 || !(pt >= 6 && pt <= 1024)) {
+            || slot < BS_FACE_USER || slot >= BS_FACE_SLOTS || !text || !len || len > 2048 || !(pt >= 6 && pt <= 1024)
+            || (hash_len && (!hash || hash_len != 64))) {
             return bs_err_copy("invalid file, slot, text or size", cap, out, cap);
         }
         NSURL *url = CFBridgingRelease(CFURLCreateFromFileSystemRepresentation(NULL, path, path_len, false));
         NSString *ext = url.pathExtension.lowercaseString;
         NSString *member = nil, *sha = nil;
+        if (hash_len) {
+            sha = [[NSString alloc] initWithBytes:hash length:hash_len encoding:NSASCIIStringEncoding];
+            if (!sha) return bs_err_copy("invalid file, slot, text or size", cap, out, cap);
+        }
         if ([ext isEqual:@"ttc"] || [ext isEqual:@"otc"]) {
             if (ps_bytes && ps_len && ps_len <= 63 && !memchr(ps_bytes, '/', ps_len) && !memchr(ps_bytes, 0, ps_len))
                 member = [[NSString alloc] initWithBytes:ps_bytes length:ps_len encoding:NSASCIIStringEncoding];
-            if (hash && hash_len == 64) sha = [[NSString alloc] initWithBytes:hash length:hash_len encoding:NSASCIIStringEncoding];
             if (!member || !sha) return bs_err_copy("collection requires an exact installed name and SHA-256", cap, out, cap);
-        } else if (ps_len || hash_len || (![ext isEqual:@"ttf"] && ![ext isEqual:@"otf"])) {
+        } else if (ps_len || (![ext isEqual:@"ttf"] && ![ext isEqual:@"otf"])) {
             return bs_err_copy("expected a standalone .otf or .ttf", cap, out, cap);
         }
         pthread_mutex_lock(&g_tm_mu);
